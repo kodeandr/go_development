@@ -1,0 +1,9 @@
+.git
+.bin
+**/.env
+**/.env.*
+**/*.log
+**/__pycache__
+coverage.out
+cover.out
+cover.html

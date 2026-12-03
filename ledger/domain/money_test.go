@@ -1,4 +1,4 @@
-package ledger
+package domain
 
 import (
 	"encoding/json"
@@ -33,14 +33,6 @@ func TestMoney(t *testing.T) {
 			if err != nil || string(encoded) != tc.want {
 				t.Fatalf("encoded %s, error %v; want %s", encoded, err, tc.want)
 			}
-			var scanned Money
-			if err := scanned.Scan([]byte(tc.want)); err != nil || scanned != amount {
-				t.Fatalf("SQL scan: %s, %v", scanned, err)
-			}
-			value, err := amount.Value()
-			if err != nil || value != tc.want {
-				t.Fatalf("SQL value: %v, %v", value, err)
-			}
 		})
 	}
 	if Money(10)+Money(20) != Money(30) {
@@ -57,10 +49,6 @@ func TestMoneyRejectsInvalidInput(t *testing.T) {
 				t.Fatalf("accepted invalid amount %q", input)
 			}
 		})
-	}
-	var amount Money
-	if err := amount.Scan(float64(0.1)); err == nil {
-		t.Fatal("float scan would lose precision")
 	}
 }
 

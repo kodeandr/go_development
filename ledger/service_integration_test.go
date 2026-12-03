@@ -7,136 +7,44 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kodeandr/go_development/ledger/domain"
 	"github.com/kodeandr/go_development/ledger/internal/cache"
-	"github.com/kodeandr/go_development/ledger/internal/db"
+	"github.com/kodeandr/go_development/ledger/internal/repository/pg"
+	"github.com/kodeandr/go_development/ledger/internal/service"
+	"github.com/kodeandr/go_development/ledger/testsupport"
 	"github.com/redis/go-redis/v9"
 )
 
 type fixture struct {
-	db         *sql.DB
-	dsn        string
-	redis      *redis.Client
-	cache      *cache.Cache
-	prefix     string
-	service    *Service
-	migrations string
-	goose      string
+	*testsupport.Fixture
+	cache   *cache.Cache
+	service *service.Service
 }
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Fatal("set TEST_DATABASE_URL to a PostgreSQL URL; integration tests create and remove isolated schemas")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	admin, err := db.Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Close() })
-	schema := fmt.Sprintf("ledger_test_%d", time.Now().UnixNano())
-	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		if _, err := admin.ExecContext(cleanupCtx, `DROP SCHEMA `+schema+` CASCADE`); err != nil {
-			t.Errorf("remove test schema: %v", err)
-		}
-	})
-	u, err := url.Parse(dsn)
-	if err != nil || u.Scheme == "" {
-		t.Fatal("TEST_DATABASE_URL must be a postgres:// URL")
-	}
-	query := u.Query()
-	query.Set("search_path", schema)
-	u.RawQuery = query.Encode()
-	f := &fixture{dsn: u.String(), prefix: schema + ":"}
-	f.db, err = db.Open(ctx, f.dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { f.db.Close() })
-	f.migrations, err = filepath.Abs("migrations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.goose, err = filepath.Abs("../.bin/goose")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if binary := os.Getenv("GOOSE_BIN"); binary != "" {
-		f.goose = binary
-	}
-	f.migrate(t, "up")
-	addr := os.Getenv("TEST_REDIS_ADDR")
-	if addr == "" {
-		addr = "localhost:6379"
-	}
-	f.redis = redis.NewClient(&redis.Options{
-		Addr: addr, DB: 15, Password: os.Getenv("TEST_REDIS_PASSWORD"),
-		DialTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second,
-		ContextTimeoutEnabled: true, MaxRetries: -1,
-	})
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		var cursor uint64
-		for {
-			keys, next, err := f.redis.Scan(cleanupCtx, cursor, f.prefix+"*", 100).Result()
-			if err != nil {
-				t.Errorf("scan test cache keys: %v", err)
-				break
-			}
-			if len(keys) != 0 {
-				if err := f.redis.Del(cleanupCtx, keys...).Err(); err != nil {
-					t.Errorf("remove test cache keys: %v", err)
-				}
-			}
-			cursor = next
-			if cursor == 0 {
-				break
-			}
-		}
-		f.redis.Close()
-	})
-	if err := f.redis.Ping(ctx).Err(); err != nil {
-		t.Fatal(err)
-	}
-	f.cache = cache.New(f.redis, f.prefix)
-	f.service = newService(f.db, f.cache, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	f := &fixture{Fixture: testsupport.New(t, ".")}
+	f.cache = cache.New(f.Redis, f.Prefix)
+	f.service = newTestService(f.Database, f.cache, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return f
 }
 
-func (f *fixture) migrate(t *testing.T, command string) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	output, err := exec.CommandContext(ctx, f.goose, "-dir", f.migrations, "postgres", f.dsn, command).CombinedOutput()
-	if err != nil {
-		t.Fatalf("goose %s: %v\n%s\nInstall Goose with make tools before integration tests.", command, err, output)
-	}
+func newTestService(database *sql.DB, reportCache *cache.Cache, logger *slog.Logger) *service.Service {
+	store := pg.New(database)
+	return service.New(store, store, store, reportCache, logger)
 }
 
-func add(t *testing.T, f *fixture, category string, amount Money, date string) Transaction {
+func add(t *testing.T, f *fixture, category string, amount domain.Money, date string) domain.Transaction {
 	t.Helper()
-	expense := Transaction{Category: category, Amount: amount, Date: date, Description: "test purchase"}
+	expense := domain.Transaction{Category: category, Amount: amount, Date: date, Description: "test purchase"}
 	if err := f.service.AddTransaction(context.Background(), &expense); err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +57,8 @@ func add(t *testing.T, f *fixture, category string, amount Money, date string) T
 func TestIntegrationBudgetUpsertAndLimits(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	for _, limit := range []Money{5_000, 10_000} {
-		if err := f.service.SetBudget(ctx, Budget{Category: "food", Limit: limit}); err != nil {
+	for _, limit := range []domain.Money{5_000, 10_000} {
+		if _, err := f.service.SetBudget(ctx, domain.Budget{Category: "food", Limit: limit}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -160,8 +68,8 @@ func TestIntegrationBudgetUpsertAndLimits(t *testing.T) {
 	}
 	add(t, f, "food", 6_010, "2026-01-10")
 	last := add(t, f, "food", 3_990, "2026-01-10")
-	rejected := Transaction{Category: "food", Amount: 1, Date: "2026-01-10"}
-	if err := f.service.AddTransaction(ctx, &rejected); !errors.Is(err, ErrBudgetExceeded) || rejected.ID != 0 {
+	rejected := domain.Transaction{Category: "food", Amount: 1, Date: "2026-01-10"}
+	if err := f.service.AddTransaction(ctx, &rejected); !errors.Is(err, domain.ErrBudgetExceeded) || rejected.ID != 0 {
 		t.Fatalf("expected a budget conflict without an id; got %v, id=%d", err, rejected.ID)
 	}
 	transactions, err := f.service.ListTransactions(ctx)
@@ -169,8 +77,8 @@ func TestIntegrationBudgetUpsertAndLimits(t *testing.T) {
 		t.Fatalf("rejected transaction was inserted or ordering is wrong: %+v, %v", transactions, err)
 	}
 	add(t, f, "without-budget", 50_000, "2026-01-11")
-	var spent Money
-	if err := f.db.QueryRow(`SELECT SUM(amount) FROM expenses WHERE category='food'`).Scan(&spent); err != nil || spent != 10_000 {
+	var spent string
+	if err := f.Database.QueryRow(`SELECT SUM(amount)::text FROM expenses WHERE category='food'`).Scan(&spent); err != nil || spent != "100.00" {
 		t.Fatalf("spent %s, error %v", spent, err)
 	}
 }
@@ -178,10 +86,10 @@ func TestIntegrationBudgetUpsertAndLimits(t *testing.T) {
 func TestIntegrationValidationAndConstraints(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	if err := f.service.SetBudget(ctx, Budget{Category: "food", Limit: 0}); err == nil {
+	if _, err := f.service.SetBudget(ctx, domain.Budget{Category: "food", Limit: 0}); err == nil {
 		t.Fatal("zero budget was accepted")
 	}
-	for _, tx := range []Transaction{
+	for _, tx := range []domain.Transaction{
 		{Category: "food", Amount: 0, Date: "2026-01-01"},
 		{Category: "food", Amount: -100, Date: "2026-01-01"},
 		{Category: " ", Amount: 100, Date: "2026-01-01"},
@@ -200,7 +108,7 @@ func TestIntegrationValidationAndConstraints(t *testing.T) {
 		`INSERT INTO budgets(category, limit_amount) VALUES ('negative', -1)`,
 		`INSERT INTO expenses(amount, category, date) VALUES (0, 'food', '2026-01-01')`,
 	} {
-		if _, err := f.db.Exec(query); err == nil {
+		if _, err := f.Database.Exec(query); err == nil {
 			t.Fatalf("database constraint is missing: %s", query)
 		}
 	}
@@ -210,7 +118,7 @@ func TestIntegrationConcurrentSpending(t *testing.T) {
 	f := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := f.service.SetBudget(ctx, Budget{Category: "food", Limit: 10_000}); err != nil {
+	if _, err := f.service.SetBudget(ctx, domain.Budget{Category: "food", Limit: 10_000}); err != nil {
 		t.Fatal(err)
 	}
 	var accepted, conflicts atomic.Int32
@@ -219,12 +127,12 @@ func TestIntegrationConcurrentSpending(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			tx := Transaction{Category: "food", Amount: 1_000, Date: "2026-01-01"}
+			tx := domain.Transaction{Category: "food", Amount: 1_000, Date: "2026-01-01"}
 			err := f.service.AddTransaction(ctx, &tx)
 			switch {
 			case err == nil:
 				accepted.Add(1)
-			case errors.Is(err, ErrBudgetExceeded):
+			case errors.Is(err, domain.ErrBudgetExceeded):
 				conflicts.Add(1)
 			default:
 				t.Errorf("concurrent request failed: %v", err)
@@ -236,8 +144,8 @@ func TestIntegrationConcurrentSpending(t *testing.T) {
 		t.Fatalf("accepted=%d, conflicts=%d; want 10 and 10", accepted.Load(), conflicts.Load())
 	}
 	var count int
-	var total Money
-	if err := f.db.QueryRow(`SELECT COUNT(*), SUM(amount) FROM expenses`).Scan(&count, &total); err != nil || count != 10 || total != 10_000 {
+	var total string
+	if err := f.Database.QueryRow(`SELECT COUNT(*), SUM(amount)::text FROM expenses`).Scan(&count, &total); err != nil || count != 10 || total != "100.00" {
 		t.Fatalf("rows=%d, total=%s, error=%v", count, total, err)
 	}
 }
@@ -245,17 +153,17 @@ func TestIntegrationConcurrentSpending(t *testing.T) {
 func TestIntegrationDataSurvivesNewConnection(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	if err := f.service.SetBudget(ctx, Budget{Category: "food", Limit: 10_000}); err != nil {
+	if _, err := f.service.SetBudget(ctx, domain.Budget{Category: "food", Limit: 10_000}); err != nil {
 		t.Fatal(err)
 	}
 	expense := add(t, f, "food", 123, "2026-01-01")
-	f.db.Close()
+	f.Database.Close()
 	var err error
-	f.db, err = db.Open(ctx, f.dsn)
+	f.Database, err = pg.Connect(ctx, f.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.service = newService(f.db, f.cache, slog.Default())
+	f.service = newTestService(f.Database, f.cache, slog.Default())
 	budgets, err := f.service.ListBudgets(ctx)
 	if err != nil || len(budgets) != 1 {
 		t.Fatalf("budgets after reopening: %+v, %v", budgets, err)
@@ -270,7 +178,8 @@ func TestIntegrationReportCache(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	var logs bytes.Buffer
-	f.service.log = slog.New(slog.NewTextHandler(&logs, nil))
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	f.service = newTestService(f.Database, f.cache, logger)
 	add(t, f, "food", 1_000, "2026-01-01")
 	add(t, f, "food", 100, "2026-01-31")
 	add(t, f, "travel", 500, "2026-01-15")
@@ -284,28 +193,28 @@ func TestIntegrationReportCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ttl, err := f.redis.TTL(ctx, key).Result()
+	ttl, err := f.Redis.TTL(ctx, key).Result()
 	if err != nil || ttl <= 0 || ttl > cache.ReportTTL {
 		t.Fatalf("report TTL: %v, %v", ttl, err)
 	}
 	// Закрытая БД доказывает, что второй запрос читает Redis, а не пересчитывает отчёт.
-	f.db.Close()
+	f.Database.Close()
 	second, err := f.service.GetReportSummary(ctx, first.From, first.To)
 	if err != nil || second.Total != first.Total {
 		t.Fatalf("cache hit with closed database: %+v, %v", second, err)
 	}
-	f.db, err = db.Open(ctx, f.dsn)
+	f.Database, err = pg.Connect(ctx, f.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.service.db = f.db
+	f.service = newTestService(f.Database, f.cache, logger)
 	if !strings.Contains(logs.String(), "cache=hit") || !strings.Contains(logs.String(), "cache=miss") {
 		t.Fatalf("cache hit/miss were not logged: %s", logs.String())
 	}
-	if _, err := f.db.Exec(`INSERT INTO expenses(amount, category, date) VALUES (2.00, 'food', '2026-01-15')`); err != nil {
+	if _, err := f.Database.Exec(`INSERT INTO expenses(amount, category, date) VALUES (2.00, 'food', '2026-01-15')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.redis.PExpire(ctx, key, time.Millisecond).Err(); err != nil {
+	if err := f.Redis.PExpire(ctx, key, time.Millisecond).Err(); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(10 * time.Millisecond)
@@ -322,7 +231,7 @@ func TestIntegrationReportCache(t *testing.T) {
 	if err != nil || newKey == key {
 		t.Fatalf("report key version did not change: %s, %v", newKey, err)
 	}
-	if err := f.redis.Set(ctx, newKey, "not JSON", cache.ReportTTL).Err(); err != nil {
+	if err := f.Redis.Set(ctx, newKey, "not JSON", cache.ReportTTL).Err(); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err := f.service.GetReportSummary(ctx, first.From, first.To)
@@ -338,7 +247,7 @@ func TestIntegrationRedisFailureDoesNotLoseTransactions(t *testing.T) {
 		ContextTimeoutEnabled: true, MaxRetries: -1,
 	})
 	defer brokenClient.Close()
-	f.service.cache = cache.New(brokenClient, f.prefix)
+	f.service = newTestService(f.Database, cache.New(brokenClient, f.Prefix), slog.Default())
 	add(t, f, "food", 250, "2026-01-01")
 	report, err := f.service.GetReportSummary(context.Background(), "2026-01-01", "2026-01-01")
 	if err != nil || report.Total != 250 {
@@ -348,15 +257,15 @@ func TestIntegrationRedisFailureDoesNotLoseTransactions(t *testing.T) {
 
 func TestIntegrationMigrationsUpAndDown(t *testing.T) {
 	f := setup(t)
-	f.migrate(t, "up")
+	f.Migrate(t, "up")
 	for i := 0; i < 2; i++ {
-		f.migrate(t, "down")
+		f.Migrate(t, "down")
 	}
 	var budgets, expenses sql.NullString
-	if err := f.db.QueryRow(`SELECT to_regclass('budgets')::text, to_regclass('expenses')::text`).Scan(&budgets, &expenses); err != nil || budgets.Valid || expenses.Valid {
+	if err := f.Database.QueryRow(`SELECT to_regclass('budgets')::text, to_regclass('expenses')::text`).Scan(&budgets, &expenses); err != nil || budgets.Valid || expenses.Valid {
 		t.Fatalf("down did not remove tables: %v, %v, %v", budgets, expenses, err)
 	}
-	f.migrate(t, "up")
+	f.Migrate(t, "up")
 }
 
 func TestIntegrationLoadBudgets(t *testing.T) {
@@ -381,20 +290,30 @@ func TestIntegrationLoadBudgets(t *testing.T) {
 
 func TestIntegrationOpenAndPool(t *testing.T) {
 	f := setup(t)
-	t.Setenv("DATABASE_URL", f.dsn)
-	t.Setenv("REDIS_ADDR", f.redis.Options().Addr)
-	t.Setenv("REDIS_DB", "15")
-	t.Setenv("REDIS_PASSWORD", f.redis.Options().Password)
-	t.Setenv("REDIS_KEY_PREFIX", f.prefix)
-	service, err := Open(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	f.Configure(t)
+	if got := f.Database.Stats().MaxOpenConnections; got != 10 {
+		t.Fatalf("max open connections = %d, want 10", got)
+	}
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := Open(canceled, logger); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Open should honor context cancellation, got %v", err)
+	}
+	app, closeFn, err := Open(ctx, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer service.Close()
-	if err := service.Ping(context.Background()); err != nil {
+	if err := app.Ping(ctx); err != nil {
+		closeFn()
 		t.Fatal(err)
 	}
-	if got := service.db.Stats().MaxOpenConnections; got != 10 {
-		t.Fatalf("max open connections = %d, want 10", got)
+	if err := closeFn(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Ping(ctx); err == nil {
+		t.Fatal("application still uses the database after cleanup")
 	}
 }

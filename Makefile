@@ -12,7 +12,7 @@ tools:
 	GOBIN=$(CURDIR)/.bin go install -tags='$(GOOSE_TAGS)' github.com/pressly/goose/v3/cmd/goose@v3.24.3
 
 up:
-	docker compose up -d --wait
+	docker compose up -d --wait db redis
 
 down:
 	docker compose down
