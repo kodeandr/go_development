@@ -3,29 +3,35 @@ package ledger
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/kodeandr/go_development/ledger/internal/cache"
 	"github.com/kodeandr/go_development/ledger/internal/config"
-	"github.com/kodeandr/go_development/ledger/internal/db"
+	"github.com/kodeandr/go_development/ledger/internal/repository/pg"
+	"github.com/kodeandr/go_development/ledger/internal/service"
 	"github.com/redis/go-redis/v9"
 )
 
-// Open создаёт экземпляр Ledger с настройками из окружения.
-// Gateway использует этот же пакет напрямую, как в контракте ДЗ №5.
-func Open(ctx context.Context, logger *slog.Logger) (*Service, error) {
+type application struct {
+	*service.Service
+	ping func(context.Context) error
+}
+
+func (a *application) Ping(ctx context.Context) error { return a.ping(ctx) }
+
+// Open assembles Ledger using the environment and returns its resource cleanup.
+func Open(ctx context.Context, logger *slog.Logger) (Service, func() error, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL)
+	database, err := pg.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	logger.Info("connected to PostgreSQL", "max_open_conns", 10, "max_idle_conns", 5)
 	reportCache, err := cache.Open(ctx, &redis.Options{
@@ -34,29 +40,24 @@ func Open(ctx context.Context, logger *slog.Logger) (*Service, error) {
 		ContextTimeoutEnabled: true, MaxRetries: -1,
 	}, cfg.RedisKeyPrefix)
 	if err != nil {
-		database.Close()
-		return nil, err
+		return nil, nil, errors.Join(err, database.Close())
 	}
 	logger.Info("connected to Redis", "addr", cfg.RedisAddr, "db", cfg.RedisDB)
+	closeFn := func() error { return errors.Join(reportCache.Close(), database.Close()) }
+	store := pg.New(database)
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := database.QueryContext(checkCtx, `SELECT b.category, b.limit_amount, e.id, e.amount, e.description, e.date FROM budgets b CROSS JOIN expenses e LIMIT 0`)
-	if err != nil {
-		reportCache.Close()
-		database.Close()
-		return nil, fmt.Errorf("database schema is not ready; run goose up before starting Ledger: %w", err)
+	if err := store.CheckSchema(checkCtx); err != nil {
+		return nil, nil, errors.Join(err, closeFn())
 	}
-	rows.Close()
-	return newService(database, reportCache, logger), nil
-}
-
-func (s *Service) Close() error {
-	return errors.Join(s.cache.Close(), s.db.Close())
-}
-
-func (s *Service) Ping(ctx context.Context) error {
-	if err := s.db.PingContext(ctx); err != nil {
-		return err
+	app := &application{
+		Service: service.New(store, store, store, reportCache, logger),
+		ping: func(ctx context.Context) error {
+			if err := database.PingContext(ctx); err != nil {
+				return err
+			}
+			return reportCache.Ping(ctx)
+		},
 	}
-	return s.cache.Ping(ctx)
+	return app, closeFn, nil
 }

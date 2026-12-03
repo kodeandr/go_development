@@ -12,15 +12,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kodeandr/go_development/ledger"
+	"github.com/kodeandr/go_development/ledger/domain"
 )
 
 type Ledger interface {
-	SetBudget(context.Context, ledger.Budget) error
-	ListBudgets(context.Context) ([]ledger.Budget, error)
-	AddTransaction(context.Context, *ledger.Transaction) error
-	ListTransactions(context.Context) ([]ledger.Transaction, error)
-	GetReportSummary(context.Context, string, string) (ledger.ReportSummary, error)
+	SetBudget(context.Context, domain.Budget) (domain.Budget, error)
+	ListBudgets(context.Context) ([]domain.Budget, error)
+	AddTransaction(context.Context, *domain.Transaction) error
+	ListTransactions(context.Context) ([]domain.Transaction, error)
+	GetReportSummary(context.Context, string, string) (domain.ReportSummary, error)
 }
 
 type handler struct {
@@ -77,13 +77,8 @@ func (h *handler) setBudget(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	budget := request.toDomain()
-	budget.Category = strings.TrimSpace(budget.Category)
-	if err := budget.Validate(); err != nil {
-		h.writeError(w, err)
-		return
-	}
-	if err := h.ledger.SetBudget(r.Context(), budget); err != nil {
+	budget, err := h.ledger.SetBudget(r.Context(), request.toDomain())
+	if err != nil {
 		h.writeError(w, err)
 		return
 	}
@@ -109,10 +104,6 @@ func (h *handler) addTransaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	transaction := request.toDomain()
-	if err := transaction.Validate(); err != nil {
-		h.writeError(w, err)
-		return
-	}
 	if err := h.ledger.AddTransaction(r.Context(), &transaction); err != nil {
 		h.writeError(w, err)
 		return
@@ -163,9 +154,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, result any) bool {
 }
 
 func (h *handler) writeError(w http.ResponseWriter, err error) {
-	var validationError *ledger.ValidationError
+	var validationError *domain.ValidationError
 	switch {
-	case errors.Is(err, ledger.ErrBudgetExceeded):
+	case errors.Is(err, domain.ErrBudgetExceeded):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "budget exceeded"})
 	case errors.As(err, &validationError):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": validationError.Error()})

@@ -5,107 +5,32 @@ package api
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kodeandr/go_development/ledger"
-	"github.com/redis/go-redis/v9"
+	"github.com/kodeandr/go_development/ledger/domain"
+	"github.com/kodeandr/go_development/ledger/testsupport"
 )
 
 func TestIntegrationGatewayAPI(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Fatal("set TEST_DATABASE_URL to run the PostgreSQL/Redis HTTP integration test")
-	}
+	testsupport.New(t, filepath.Join("..", "..", "..", "ledger")).Configure(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Close() })
-	schema := fmt.Sprintf("gateway_test_%d", time.Now().UnixNano())
-	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		if _, err := admin.ExecContext(cleanupCtx, `DROP SCHEMA `+schema+` CASCADE`); err != nil {
-			t.Errorf("remove test schema: %v", err)
-		}
-	})
-	u, err := url.Parse(dsn)
-	if err != nil || u.Scheme == "" {
-		t.Fatal("TEST_DATABASE_URL must be a postgres:// URL")
-	}
-	query := u.Query()
-	query.Set("search_path", schema)
-	u.RawQuery = query.Encode()
-	goose, err := filepath.Abs("../../../.bin/goose")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if binary := os.Getenv("GOOSE_BIN"); binary != "" {
-		goose = binary
-	}
-	migrations, err := filepath.Abs("../../../ledger/migrations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if output, err := exec.CommandContext(ctx, goose, "-dir", migrations, "postgres", u.String(), "up").CombinedOutput(); err != nil {
-		t.Fatalf("goose up: %v\n%s", err, output)
-	}
-	addr := os.Getenv("TEST_REDIS_ADDR")
-	if addr == "" {
-		addr = "localhost:6379"
-	}
-	t.Setenv("DATABASE_URL", u.String())
-	t.Setenv("REDIS_ADDR", addr)
-	t.Setenv("REDIS_DB", "15")
-	t.Setenv("REDIS_PASSWORD", os.Getenv("TEST_REDIS_PASSWORD"))
-	t.Setenv("REDIS_KEY_PREFIX", schema+":")
-	client := redis.NewClient(&redis.Options{Addr: addr, DB: 15, Password: os.Getenv("TEST_REDIS_PASSWORD"), MaxRetries: -1})
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		var cursor uint64
-		for {
-			keys, next, err := client.Scan(cleanupCtx, cursor, schema+":*", 100).Result()
-			if err != nil {
-				t.Errorf("scan test cache: %v", err)
-				break
-			}
-			if len(keys) > 0 {
-				if err := client.Del(cleanupCtx, keys...).Err(); err != nil {
-					t.Errorf("remove test cache: %v", err)
-				}
-			}
-			cursor = next
-			if cursor == 0 {
-				break
-			}
-		}
-		client.Close()
-	})
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	service, err := ledger.Open(ctx, logger)
+	service, closeFn, err := ledger.Open(ctx, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { service.Close() })
+	t.Cleanup(func() { closeFn() })
 	handler := New(service, service.Ping, logger)
 	request := func(t *testing.T, method, path, body string, status int) []byte {
 		t.Helper()
@@ -130,9 +55,9 @@ func TestIntegrationGatewayAPI(t *testing.T) {
 	})
 	t.Run("budget_upsert_and_get", func(t *testing.T) {
 		for _, limit := range []int{50, 100} {
-			body := request(t, "POST", "/api/budgets", fmt.Sprintf(`{"category":"food","limit":%d}`, limit), 201)
+			body := request(t, "POST", "/api/budgets", fmt.Sprintf(`{"category":"  food  ","limit":%d}`, limit), 201)
 			var budget BudgetResponse
-			if err := json.Unmarshal(body, &budget); err != nil || budget.Limit != ledger.Money(limit*100) {
+			if err := json.Unmarshal(body, &budget); err != nil || budget.Category != "food" || budget.Limit != domain.Money(limit*100) {
 				t.Fatalf("created budget: %s, %v", body, err)
 			}
 			if bytes.Contains(body, []byte("limit_amount")) {
