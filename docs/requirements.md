@@ -1,5 +1,13 @@
 # Соответствие требованиям
 
+| Критерий ДЗ №9 | Реализация и проверка |
+| --- | --- |
+| Таймаут на всех API-маршрутах | `gateway/internal/api/middleware.go`, `TestAPITimeoutReachesReportAndBudgets`, `TestCanceledRequestDiscardsLateResponse` |
+| Валидация дат и JSON-сводка | Контракт маршрута проверяет `TestIntegrationGatewayAPI`, включительные границы и кеш проверяет `TestIntegrationReportCache` |
+| Горутина на категорию, `WaitGroup` и сбор результатов | `ledger/internal/service/report.go`, `TestReportCalculatesCategoriesConcurrently` и детектор гонок в `make test` |
+| Отмена работы и остановка heartbeat | `TestReportStopsWorkersOnCancellation` и `TestReportHeartbeatExitsOnCancel` |
+| Контексты SQL и ручная проверка `504` | `ledger/internal/repository/pg/expenses.go` и сценарий с блокировкой PostgreSQL в разделе «Таймауты запросов» |
+
 В ДЗ №8 выделены домен, репозитории и сервис. Бюджеты и расходы хранятся
 в PostgreSQL, отчёты кешируются в Redis.
 

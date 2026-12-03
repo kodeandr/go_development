@@ -102,7 +102,7 @@ curl -i http://localhost:8080/healthz
 | GET | `/api/budgets` | Бюджеты по категориям, 200 |
 | POST | `/api/transactions` | Новый расход, 201; превышение бюджета — 409 |
 | GET | `/api/transactions` | Расходы по `date DESC, id DESC`, 200 |
-| GET | `/api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` | Отчёт за включительный период, 200 |
+| GET | `/api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` | Суммы по категориям за включительный период, 200 |
 
 ```bash
 curl -i -X POST http://localhost:8080/api/budgets \
@@ -120,8 +120,68 @@ curl -sS http://localhost:8080/api/transactions
 маршрута `/ping` сохранено текстовое тело `pong`. Middleware журналирует метод,
 путь и длительность каждого запроса.
 
-Полная последовательность cURL, включая превышение лимита и два запроса
-отчёта, — в [gateway/README.md](gateway/README.md).
+Например, для февральских расходов `350.00` на книги и `89.50` на транспорт
+запрос и ответ выглядят так.
+
+```bash
+curl -sS 'http://localhost:8080/api/reports/summary?from=2026-02-01&to=2026-02-28'
+```
+
+```json
+{
+  "from": "2026-02-01",
+  "to": "2026-02-28",
+  "total": 439.50,
+  "by_category": [
+    {"category": "Книги", "amount": 350.00},
+    {"category": "Транспорт", "amount": 89.50}
+  ]
+}
+```
+
+Обе границы обязательны. Некорректные даты дают `400` с описанием ошибки.
+За период без расходов API возвращает нулевой итог и пустой массив категорий.
+Другие примеры запросов приведены в [инструкции Gateway](gateway/README.md).
+
+## Таймауты запросов
+
+Gateway задаёт общий лимит `2s` на обработку каждого запроса. Переменная
+`GATEWAY_REQUEST_TIMEOUT` принимает положительную длительность Go, например
+`1500ms` или `5s`. Неверное значение останавливает запуск Gateway с ошибкой.
+
+По истечении дедлайна Gateway возвращает `504 Gateway Timeout` с JSON
+`{"error":"request canceled or timed out"}`. При разрыве соединения контекст
+также отменяется, чтобы PostgreSQL и горутины отчёта завершили работу.
+
+Для проверки запустите Gateway с коротким таймаутом и свежим префиксом кеша.
+
+```bash
+GATEWAY_REQUEST_TIMEOUT=50ms REDIS_KEY_PREFIX="cashcraft:timeout:$(date +%s):" make run-gateway
+```
+
+В отдельном терминале подключитесь к локальной тестовой БД.
+
+```bash
+docker compose exec postgres psql -U postgres -d cashapp
+```
+
+В сессии PostgreSQL оставьте открытой транзакцию с блокировкой таблицы.
+
+```sql
+BEGIN;
+LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;
+```
+
+В третьем терминале выполните запрос. Ожидается `504` и JSON-ошибка.
+
+```bash
+curl -i 'http://localhost:8080/api/reports/summary?from=2026-02-01&to=2026-02-28'
+```
+
+В логе Gateway появится `report calculation stopped` с причиной отмены.
+Выполните `ROLLBACK` в сессии PostgreSQL, перезапустите Gateway с обычным
+таймаутом и повторите запрос. Ожидается `200`. У короткого запроса таймаут
+может наступить раньше первого тика heartbeat.
 
 ## Правила и хранение
 

@@ -31,7 +31,7 @@ func TestIntegrationGatewayAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { closeFn() })
-	handler := New(service, service.Ping, logger)
+	handler := New(service, service.Ping, logger, 2*time.Second)
 	request := func(t *testing.T, method, path, body string, status int) []byte {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))

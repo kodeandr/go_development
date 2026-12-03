@@ -28,7 +28,7 @@ type handler struct {
 	log    *slog.Logger
 }
 
-func New(service Ledger, health func(context.Context) error, logger *slog.Logger) http.Handler {
+func New(service Ledger, health func(context.Context) error, logger *slog.Logger, requestTimeout time.Duration) http.Handler {
 	h := &handler{ledger: service, log: logger}
 	healthHandler := func(w http.ResponseWriter, r *http.Request) {
 		if err := health(r.Context()); err != nil {
@@ -49,8 +49,6 @@ func New(service Ledger, health func(context.Context) error, logger *slog.Logger
 		}},
 	}
 	router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
 		methods, exists := routes[r.URL.Path]
 		if !exists {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
@@ -67,9 +65,9 @@ func New(service Ledger, health func(context.Context) error, logger *slog.Logger
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		next(w, r.WithContext(ctx))
+		next(w, r)
 	})
-	return Logging(logger)(router)
+	return Logging(logger)(WithRequestTimeout(requestTimeout)(router))
 }
 
 func (h *handler) setBudget(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +77,7 @@ func (h *handler) setBudget(w http.ResponseWriter, r *http.Request) {
 	}
 	budget, err := h.ledger.SetBudget(r.Context(), request.toDomain())
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(r.Context(), w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, budgetResponse(budget))
@@ -88,7 +86,7 @@ func (h *handler) setBudget(w http.ResponseWriter, r *http.Request) {
 func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
 	budgets, err := h.ledger.ListBudgets(r.Context())
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(r.Context(), w, err)
 		return
 	}
 	response := make([]BudgetResponse, 0, len(budgets))
@@ -105,7 +103,7 @@ func (h *handler) addTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 	transaction := request.toDomain()
 	if err := h.ledger.AddTransaction(r.Context(), &transaction); err != nil {
-		h.writeError(w, err)
+		h.writeError(r.Context(), w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, transactionResponse(transaction))
@@ -114,7 +112,7 @@ func (h *handler) addTransaction(w http.ResponseWriter, r *http.Request) {
 func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 	transactions, err := h.ledger.ListTransactions(r.Context())
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(r.Context(), w, err)
 		return
 	}
 	response := make([]TransactionResponse, 0, len(transactions))
@@ -127,7 +125,7 @@ func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 func (h *handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 	summary, err := h.ledger.GetReportSummary(r.Context(), r.URL.Query().Get("from"), r.URL.Query().Get("to"))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(r.Context(), w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, reportResponse(summary))
@@ -153,9 +151,11 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, result any) bool {
 	return true
 }
 
-func (h *handler) writeError(w http.ResponseWriter, err error) {
+func (h *handler) writeError(ctx context.Context, w http.ResponseWriter, err error) {
 	var validationError *domain.ValidationError
 	switch {
+	case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		writeRequestTimeout(w)
 	case errors.Is(err, domain.ErrBudgetExceeded):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "budget exceeded"})
 	case errors.As(err, &validationError):

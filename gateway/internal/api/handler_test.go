@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kodeandr/go_development/ledger/domain"
 )
@@ -73,7 +74,7 @@ func TestHTTPContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := &stubLedger{err: tc.serviceErr}
-			h := New(service, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			h := New(service, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
 			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
@@ -93,7 +94,7 @@ func TestHTTPContract(t *testing.T) {
 
 func TestPingAndLogging(t *testing.T) {
 	var logs bytes.Buffer
-	h := New(&stubLedger{}, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(&logs, nil)))
+	h := New(&stubLedger{}, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(&logs, nil)), 2*time.Second)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ping", nil))
 	if w.Code != 200 || w.Body.String() != "pong" {
@@ -115,7 +116,7 @@ func TestRejectMalformedJSONBeforeStorage(t *testing.T) {
 	} {
 		t.Run(body, func(t *testing.T) {
 			s := &stubLedger{}
-			h := New(s, func(context.Context) error { return nil }, slog.Default())
+			h := New(s, func(context.Context) error { return nil }, slog.Default(), 2*time.Second)
 			r := httptest.NewRequest(http.MethodPost, "/api/budgets", strings.NewReader(body))
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
@@ -128,7 +129,7 @@ func TestRejectMalformedJSONBeforeStorage(t *testing.T) {
 }
 
 func TestHealthAndContentType(t *testing.T) {
-	h := New(&stubLedger{}, func(context.Context) error { return errors.New("connection lost") }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := New(&stubLedger{}, func(context.Context) error { return errors.New("connection lost") }, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
 	for _, tc := range []struct {
 		method, path string
 		status       int
