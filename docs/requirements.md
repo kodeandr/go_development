@@ -1,5 +1,13 @@
 # Соответствие требованиям
 
+| Критерий ДЗ №11 | Реализация и проверка |
+| --- | --- |
+| Двухэтапная сборка Gateway и Ledger | `gateway/Dockerfile` и `ledger/Dockerfile`, отдельные команды `docker build` |
+| Сеть и готовность хранилищ | `docker-compose.yml`, DNS-имена `db` и `redis`, healthcheck и условия запуска Gateway |
+| Явные миграции Goose | Раздел «Запуск в Docker Compose» в README, миграции выполняются с хоста до старта Gateway |
+| Статус Gateway и API | `docker compose ps`, `wget` внутри контейнера, cURL с хоста для бюджета, расходов, отчёта и импорта |
+| Сохранность данных | Том `postgres_data`. После `down` и повторного запуска бюджеты и расходы читаются через API. |
+
 | Критерий ДЗ №10 | Реализация и проверка |
 | --- | --- |
 | HTTP-эндпоинт, параметр workers, частичный успех | `gateway/internal/api/bulk.go`, `TestIntegrationGatewayAPI/bulk`, тесты ошибок входа в `bulk_test.go` |
