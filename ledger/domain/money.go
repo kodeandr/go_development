@@ -1,7 +1,6 @@
-package ledger
+package domain
 
 import (
-	"database/sql/driver"
 	"fmt"
 	"strconv"
 	"strings"
@@ -67,25 +66,6 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 	value, err := ParseMoney(string(data))
 	if err == nil {
 		*m = value
-	}
-	return err
-}
-
-func (m Money) Value() (driver.Value, error) { return m.String(), nil }
-
-func (m *Money) Scan(src any) error {
-	var value string
-	switch src := src.(type) {
-	case string:
-		value = src
-	case []byte:
-		value = string(src)
-	default:
-		return fmt.Errorf("cannot scan %T as Money", src)
-	}
-	parsed, err := ParseMoney(value)
-	if err == nil {
-		*m = parsed
 	}
 	return err
 }

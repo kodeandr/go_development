@@ -29,8 +29,8 @@ make run-gateway
 ```
 
 `GATEWAY_ADDR` по умолчанию `:8080`. Можно запускать отдельно:
-`cd gateway && go run .`. Gateway создаёт экземпляр `ledger.Service` при старте,
-поэтому настройки подключения нужны и ему. Подробности — в
+`cd gateway && go run .`. Gateway получает `ledger.Service` через `ledger.Open(ctx, logger)` при старте.
+Фабрика читает настройки из окружения процесса. Подробности — в
 [инструкции Ledger](../ledger/README.md).
 
 ## cURL
