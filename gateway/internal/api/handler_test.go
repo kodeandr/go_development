@@ -16,6 +16,7 @@ import (
 )
 
 type stubLedger struct {
+	Ledger
 	err   error
 	calls int
 }

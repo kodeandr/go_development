@@ -19,6 +19,7 @@ type Ledger interface {
 	SetBudget(context.Context, domain.Budget) (domain.Budget, error)
 	ListBudgets(context.Context) ([]domain.Budget, error)
 	AddTransaction(context.Context, *domain.Transaction) error
+	ImportTransactions(context.Context, []domain.Transaction, int) (domain.ImportSummary, error)
 	ListTransactions(context.Context) ([]domain.Transaction, error)
 	GetReportSummary(context.Context, string, string) (domain.ReportSummary, error)
 }
@@ -39,10 +40,11 @@ func New(service Ledger, health func(context.Context) error, logger *slog.Logger
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
 	routes := map[string]map[string]http.HandlerFunc{
-		"/api/budgets":         {http.MethodPost: h.setBudget, http.MethodGet: h.listBudgets},
-		"/api/transactions":    {http.MethodPost: h.addTransaction, http.MethodGet: h.listTransactions},
-		"/api/reports/summary": {http.MethodGet: h.reportSummary},
-		"/healthz":             {http.MethodGet: healthHandler},
+		"/api/budgets":           {http.MethodPost: h.setBudget, http.MethodGet: h.listBudgets},
+		"/api/transactions":      {http.MethodPost: h.addTransaction, http.MethodGet: h.listTransactions},
+		"/api/transactions/bulk": {http.MethodPost: h.importTransactions},
+		"/api/reports/summary":   {http.MethodGet: h.reportSummary},
+		"/healthz":               {http.MethodGet: healthHandler},
 		"/ping": {http.MethodGet: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			_, _ = io.WriteString(w, "pong")
@@ -72,7 +74,7 @@ func New(service Ledger, health func(context.Context) error, logger *slog.Logger
 
 func (h *handler) setBudget(w http.ResponseWriter, r *http.Request) {
 	var request CreateBudgetRequest
-	if !decodeJSON(w, r, &request) {
+	if !decodeJSON(w, r, &request, "object") {
 		return
 	}
 	budget, err := h.ledger.SetBudget(r.Context(), request.toDomain())
@@ -98,7 +100,7 @@ func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) addTransaction(w http.ResponseWriter, r *http.Request) {
 	var request CreateTransactionRequest
-	if !decodeJSON(w, r, &request) {
+	if !decodeJSON(w, r, &request, "object") {
 		return
 	}
 	transaction := request.toDomain()
@@ -131,7 +133,7 @@ func (h *handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, reportResponse(summary))
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, result any) bool {
+func decodeJSON(w http.ResponseWriter, r *http.Request, result any, shape string) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
@@ -145,7 +147,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, result any) bool {
 		return false
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request must contain one JSON object"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request must contain one JSON " + shape})
 		return false
 	}
 	return true

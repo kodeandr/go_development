@@ -1,5 +1,12 @@
 # Соответствие требованиям
 
+| Критерий ДЗ №10 | Реализация и проверка |
+| --- | --- |
+| HTTP-эндпоинт, параметр workers, частичный успех | `gateway/internal/api/bulk.go`, `TestIntegrationGatewayAPI/bulk`, тесты ошибок входа в `bulk_test.go` |
+| Каналы jobs и results, WaitGroup, отдельный коллектор и атомарные счётчики | `ledger/internal/service/bulk.go`, `TestBulkImportRunsWorkersConcurrently` |
+| Отмена SQL, сводка завершённых заданий и ответ 504 | `TestBulkImportReturnsPartialSummaryOnCancel`, `TestBulkImportCountsCommitImmediatelyBeforeCancel`, `TestBulkImportTimeoutUsesGatewayError` |
+| Детектор гонок и сборка | `make test`, `make integration`, `make build`, `make smoke` |
+
 | Критерий ДЗ №9 | Реализация и проверка |
 | --- | --- |
 | Таймаут на всех API-маршрутах | `gateway/internal/api/middleware.go`, `TestAPITimeoutReachesReportAndBudgets`, `TestCanceledRequestDiscardsLateResponse` |

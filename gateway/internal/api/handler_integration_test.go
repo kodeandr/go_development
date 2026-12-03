@@ -124,5 +124,44 @@ func TestIntegrationGatewayAPI(t *testing.T) {
 			}
 		}
 	})
+	t.Run("bulk", func(t *testing.T) {
+		const bulk = "/api/transactions/bulk"
+		empty := request(t, "POST", bulk, "[]", 200)
+		if strings.TrimSpace(string(empty)) != `{"accepted":0,"rejected":0,"errors":[]}` {
+			t.Fatalf("empty import: %s", empty)
+		}
+
+		request(t, "POST", "/api/budgets", `{"category":"Книги","limit":1000}`, 201)
+		request(t, "POST", "/api/transactions", `{"amount":650,"category":"Книги","date":"2026-01-31"}`, 201)
+		const reportPath = "/api/reports/summary?from=2026-01-31&to=2026-02-28"
+		request(t, "GET", reportPath, "", 200)
+
+		body := request(t, "POST", bulk+"?workers=4", `[
+			{"amount":350,"category":"Книги","date":"2026-02-01"},
+			{"amount":350,"category":"Книги","date":"2026-02-02"},
+			{"amount":89.50,"category":"Транспорт","date":"2026-02-02"},
+			{"amount":-10,"category":"Кофе","date":"2026-02-02"}
+		]`, 200)
+		var summary importSummaryResponse
+		if err := json.Unmarshal(body, &summary); err != nil || summary.Accepted != 2 || summary.Rejected != 2 ||
+			len(summary.Errors) != 2 || summary.Errors[0].Index < 0 || summary.Errors[0].Index > 1 ||
+			summary.Errors[0].Error != "budget exceeded" || summary.Errors[1].Index != 3 ||
+			!strings.HasPrefix(summary.Errors[1].Error, "amount must be") {
+			t.Fatalf("mixed import: %s, %v", body, err)
+		}
+
+		reportBody := request(t, "GET", reportPath, "", 200)
+		var report ReportSummaryResponse
+		if err := json.Unmarshal(reportBody, &report); err != nil || report.Total != 108_950 || len(report.ByCategory) != 2 {
+			t.Fatalf("report after bulk import: %s, %v", reportBody, err)
+		}
+		totals := map[string]domain.Money{}
+		for _, row := range report.ByCategory {
+			totals[row.Category] = row.Amount
+		}
+		if totals["Книги"] != 100_000 || totals["Транспорт"] != 8_950 {
+			t.Fatalf("unexpected category totals: %v", totals)
+		}
+	})
 	t.Run("health", func(t *testing.T) { request(t, http.MethodGet, "/healthz", "", 200) })
 }
