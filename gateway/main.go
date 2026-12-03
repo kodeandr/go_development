@@ -23,11 +23,11 @@ func main() {
 }
 
 func run(ctx context.Context, logger *slog.Logger) error {
-	service, err := ledger.Open(ctx, logger)
+	service, closeFn, err := ledger.Open(ctx, logger)
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	defer closeFn()
 	addr := os.Getenv("GATEWAY_ADDR")
 	if addr == "" {
 		addr = ":8080"

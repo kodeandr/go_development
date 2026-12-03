@@ -30,11 +30,11 @@ func main() {
 }
 
 func run(ctx context.Context, logger *slog.Logger, budgetsFile string) error {
-	service, err := ledger.Open(ctx, logger)
+	service, closeFn, err := ledger.Open(ctx, logger)
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	defer closeFn()
 	if budgetsFile != "" {
 		if err := loadFile(ctx, service, budgetsFile); err != nil {
 			return err
@@ -62,7 +62,7 @@ func run(ctx context.Context, logger *slog.Logger, budgetsFile string) error {
 	return httpserver.Run(ctx, addr, mux, logger)
 }
 
-func loadFile(ctx context.Context, service *ledger.Service, path string) error {
+func loadFile(ctx context.Context, service ledger.Service, path string) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open budgets file: %w", err)
