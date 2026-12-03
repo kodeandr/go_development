@@ -10,28 +10,31 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/kodeandr/go_development/ledger"
+	"github.com/kodeandr/go_development/ledger/domain"
 )
 
 type stubLedger struct {
+	Ledger
 	err   error
 	calls int
 }
 
-func (s *stubLedger) SetBudget(_ context.Context, b ledger.Budget) error {
+func (s *stubLedger) SetBudget(_ context.Context, b domain.Budget) (domain.Budget, error) {
 	s.calls++
 	if s.err != nil {
-		return s.err
+		return domain.Budget{}, s.err
 	}
-	return b.Validate()
+	b.Category = strings.TrimSpace(b.Category)
+	return b, b.Validate()
 }
 
-func (s *stubLedger) ListBudgets(context.Context) ([]ledger.Budget, error) {
-	return []ledger.Budget{}, s.err
+func (s *stubLedger) ListBudgets(context.Context) ([]domain.Budget, error) {
+	return []domain.Budget{}, s.err
 }
 
-func (s *stubLedger) AddTransaction(_ context.Context, tx *ledger.Transaction) error {
+func (s *stubLedger) AddTransaction(_ context.Context, tx *domain.Transaction) error {
 	s.calls++
 	if s.err != nil {
 		return s.err
@@ -43,12 +46,12 @@ func (s *stubLedger) AddTransaction(_ context.Context, tx *ledger.Transaction) e
 	return nil
 }
 
-func (s *stubLedger) ListTransactions(context.Context) ([]ledger.Transaction, error) {
-	return []ledger.Transaction{}, s.err
+func (s *stubLedger) ListTransactions(context.Context) ([]domain.Transaction, error) {
+	return []domain.Transaction{}, s.err
 }
 
-func (s *stubLedger) GetReportSummary(_ context.Context, from, to string) (ledger.ReportSummary, error) {
-	return ledger.ReportSummary{}, ledger.ValidatePeriod(from, to)
+func (s *stubLedger) GetReportSummary(_ context.Context, from, to string) (domain.ReportSummary, error) {
+	return domain.ReportSummary{}, domain.ValidatePeriod(from, to)
 }
 
 func TestHTTPContract(t *testing.T) {
@@ -60,7 +63,7 @@ func TestHTTPContract(t *testing.T) {
 	}{
 		{"budget", "POST", "/api/budgets", `{"category":"food","limit":100}`, nil, 201, `"limit":100.00`},
 		{"transaction", "POST", "/api/transactions", `{"amount":10.25,"category":"food","description":"lunch","date":"2026-01-01"}`, nil, 201, `"id":7`},
-		{"limit", "POST", "/api/transactions", `{"amount":10,"category":"food","date":"2026-01-01"}`, ledger.ErrBudgetExceeded, 409, `"error":"budget exceeded"`},
+		{"limit", "POST", "/api/transactions", `{"amount":10,"category":"food","date":"2026-01-01"}`, domain.ErrBudgetExceeded, 409, `"error":"budget exceeded"`},
 		{"validation", "POST", "/api/budgets", `{"category":"food","limit":0}`, nil, 400, "limit"},
 		{"negative amount", "POST", "/api/transactions", `{"amount":-10,"category":"food","date":"2026-01-01"}`, nil, 400, "amount"},
 		{"storage error", "GET", "/api/budgets", "", errors.New("private database details"), 500, `"error":"internal server error"`},
@@ -72,7 +75,7 @@ func TestHTTPContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := &stubLedger{err: tc.serviceErr}
-			h := New(service, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			h := New(service, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
 			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
@@ -92,7 +95,7 @@ func TestHTTPContract(t *testing.T) {
 
 func TestPingAndLogging(t *testing.T) {
 	var logs bytes.Buffer
-	h := New(&stubLedger{}, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(&logs, nil)))
+	h := New(&stubLedger{}, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(&logs, nil)), 2*time.Second)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ping", nil))
 	if w.Code != 200 || w.Body.String() != "pong" {
@@ -114,7 +117,7 @@ func TestRejectMalformedJSONBeforeStorage(t *testing.T) {
 	} {
 		t.Run(body, func(t *testing.T) {
 			s := &stubLedger{}
-			h := New(s, func(context.Context) error { return nil }, slog.Default())
+			h := New(s, func(context.Context) error { return nil }, slog.Default(), 2*time.Second)
 			r := httptest.NewRequest(http.MethodPost, "/api/budgets", strings.NewReader(body))
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
@@ -127,7 +130,7 @@ func TestRejectMalformedJSONBeforeStorage(t *testing.T) {
 }
 
 func TestHealthAndContentType(t *testing.T) {
-	h := New(&stubLedger{}, func(context.Context) error { return errors.New("connection lost") }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := New(&stubLedger{}, func(context.Context) error { return errors.New("connection lost") }, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
 	for _, tc := range []struct {
 		method, path string
 		status       int

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kodeandr/go_development/ledger/domain"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -46,7 +47,7 @@ func (c *Cache) ReportKey(ctx context.Context, from, to string) (string, error) 
 	return c.prefix + "report:summary:" + from + ":" + to + ":" + version, nil
 }
 
-func (c *Cache) Get(ctx context.Context, key string, result any) (bool, error) {
+func (c *Cache) Get(ctx context.Context, key string, result *domain.ReportSummary) (bool, error) {
 	data, err := c.client.Get(ctx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return false, nil
@@ -60,7 +61,7 @@ func (c *Cache) Get(ctx context.Context, key string, result any) (bool, error) {
 	return true, nil
 }
 
-func (c *Cache) Set(ctx context.Context, key string, value any) error {
+func (c *Cache) Set(ctx context.Context, key string, value domain.ReportSummary) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err

@@ -1,16 +1,18 @@
-package ledger
+package service
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+
+	"github.com/kodeandr/go_development/ledger/domain"
 )
 
 func (s *Service) LoadBudgets(ctx context.Context, r io.Reader) error {
 	decoder := json.NewDecoder(r)
 	decoder.DisallowUnknownFields()
-	var budgets []Budget
+	var budgets []domain.Budget
 	if err := decoder.Decode(&budgets); err != nil {
 		return fmt.Errorf("read budgets JSON: %w", err)
 	}
@@ -22,12 +24,12 @@ func (s *Service) LoadBudgets(ctx context.Context, r io.Reader) error {
 	}
 	// Ошибки в данных обнаруживаются до первой записи в БД.
 	for i, budget := range budgets {
-		if err := CheckValid(budget); err != nil {
+		if err := domain.CheckValid(budget); err != nil {
 			return fmt.Errorf("budget %d: %w", i+1, err)
 		}
 	}
 	for i, budget := range budgets {
-		if err := s.SetBudget(ctx, budget); err != nil {
+		if _, err := s.SetBudget(ctx, budget); err != nil {
 			return fmt.Errorf("save budget %d: %w", i+1, err)
 		}
 	}

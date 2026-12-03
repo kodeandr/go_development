@@ -1,4 +1,4 @@
-package db
+package pg
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-func Open(ctx context.Context, dsn string) (*sql.DB, error) {
+func Connect(ctx context.Context, dsn string) (*sql.DB, error) {
 	database, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open PostgreSQL connection: %w", err)
