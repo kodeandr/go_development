@@ -1,0 +1,69 @@
+syntax = "proto3";
+package cashcraft.v1;
+option go_package = "github.com/kodeandr/go_development/api/rpc;rpc";
+
+service Auth {
+  rpc Register(Credentials) returns (User);
+  rpc Login(Credentials) returns (Token);
+}
+
+service Ledger {
+  rpc PutBudget(Budget) returns (BudgetResult);
+  rpc ListBudgets(BudgetFilter) returns (Budgets);
+  rpc AddExpense(AddExpenseRequest) returns (ExpenseResult);
+  rpc ListExpenses(Period) returns (Expenses);
+  rpc Report(Period) returns (Summary);
+  rpc ImportCSV(ImportRequest) returns (ImportResult);
+  rpc ExportCSV(Period) returns (CSV);
+}
+
+message Credentials { string email = 1; string password = 2; }
+message User { string id = 1; string email = 2; }
+message Token { string access_token = 1; int64 expires_in = 2; }
+message Budget { string category = 1; string month = 2; string limit = 3; }
+message BudgetResult { Budget budget = 1; bool created = 2; }
+message BudgetFilter { string month = 1; }
+message Budgets { repeated Budget items = 1; }
+
+message Expense {
+  int64 id = 1;
+  string date = 2;
+  string category = 3;
+  string amount = 4;
+  string description = 5;
+}
+message AddExpenseRequest { Expense expense = 1; string key = 2; }
+message ExpenseResult { Expense expense = 1; bool replayed = 2; }
+message Expenses { repeated Expense items = 1; }
+message Period { string from = 1; string to = 2; }
+message CategoryTotal {
+  string category = 1;
+  string spent = 2;
+  optional string limit = 3;
+  optional string remaining = 4;
+  optional double used_percent = 5;
+}
+message Summary {
+  string from = 1;
+  string to = 2;
+  repeated string months = 3;
+  string total = 4;
+  repeated CategoryTotal categories = 5;
+}
+message ImportRequest { bytes csv = 1; string key = 2; }
+message ImportResult {
+  int32 read = 1;
+  int32 added = 2;
+  int32 replayed = 3;
+  int32 rejected = 4;
+  repeated RowError errors = 5;
+}
+message RowError { int32 row = 1; ErrorDetail error = 2; }
+message CSV { bytes data = 1; }
+message ErrorDetail {
+  string code = 1;
+  string message = 2;
+  string field = 3;
+  string requested = 4;
+  string remaining = 5;
+}

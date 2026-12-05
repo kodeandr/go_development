@@ -1,144 +1,100 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"errors"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/kodeandr/go_development/ledger/domain"
+	"github.com/kodeandr/go_development/api/rpc"
+	"github.com/kodeandr/go_development/shared/problem"
+	"github.com/kodeandr/go_development/shared/session"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
-type stubLedger struct {
-	Ledger
-	err   error
-	calls int
+type ledgerStub struct {
+	rpc.LedgerClient
+	err error
 }
 
-func (s *stubLedger) SetBudget(_ context.Context, b domain.Budget) (domain.Budget, error) {
-	s.calls++
+func (s ledgerStub) AddExpense(ctx context.Context, req *rpc.AddExpenseRequest, _ ...grpc.CallOption) (*rpc.ExpenseResult, error) {
+	headers, ok := metadata.FromOutgoingContext(ctx)
+	if !ok || len(headers.Get("authorization")) != 1 || len(headers.Get("x-request-id")) != 1 {
+		return nil, status.Error(codes.Unauthenticated, "authorization metadata missing")
+	}
 	if s.err != nil {
-		return domain.Budget{}, s.err
+		return nil, s.err
 	}
-	b.Category = strings.TrimSpace(b.Category)
-	return b, b.Validate()
-}
-
-func (s *stubLedger) ListBudgets(context.Context) ([]domain.Budget, error) {
-	return []domain.Budget{}, s.err
-}
-
-func (s *stubLedger) AddTransaction(_ context.Context, tx *domain.Transaction) error {
-	s.calls++
-	if s.err != nil {
-		return s.err
-	}
-	if err := tx.Validate(); err != nil {
-		return err
-	}
-	tx.ID = 7
-	return nil
-}
-
-func (s *stubLedger) ListTransactions(context.Context) ([]domain.Transaction, error) {
-	return []domain.Transaction{}, s.err
-}
-
-func (s *stubLedger) GetReportSummary(_ context.Context, from, to string) (domain.ReportSummary, error) {
-	return domain.ReportSummary{}, domain.ValidatePeriod(from, to)
+	return &rpc.ExpenseResult{Expense: &rpc.Expense{Id: 23, Amount: req.GetExpense().GetAmount()}}, nil
 }
 
 func TestHTTPContract(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := session.NewVerifier(base64.StdEncoding.EncodeToString(pub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := session.NewIssuer(base64.StdEncoding.EncodeToString(priv.Seed()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _ := issuer.Issue("0123456789abcdef0123456789abcdef", time.Minute)
+	expired, _ := issuer.Issue("0123456789abcdef0123456789abcdef", -time.Minute)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	conflict := problem.RPC(&problem.Error{Status: codes.FailedPrecondition, Code: "BUDGET_EXCEEDED",
+		Message: "budget exceeded", Requested: "500.00", Remaining: "260.00"})
 	for _, tc := range []struct {
-		name, method, path, body string
-		serviceErr               error
-		status                   int
-		contains                 string
+		name, path, method, token, body string
+		err                             error
+		code                            int
+		contains                        string
 	}{
-		{"budget", "POST", "/api/budgets", `{"category":"food","limit":100}`, nil, 201, `"limit":100.00`},
-		{"transaction", "POST", "/api/transactions", `{"amount":10.25,"category":"food","description":"lunch","date":"2026-01-01"}`, nil, 201, `"id":7`},
-		{"limit", "POST", "/api/transactions", `{"amount":10,"category":"food","date":"2026-01-01"}`, domain.ErrBudgetExceeded, 409, `"error":"budget exceeded"`},
-		{"validation", "POST", "/api/budgets", `{"category":"food","limit":0}`, nil, 400, "limit"},
-		{"negative amount", "POST", "/api/transactions", `{"amount":-10,"category":"food","date":"2026-01-01"}`, nil, 400, "amount"},
-		{"storage error", "GET", "/api/budgets", "", errors.New("private database details"), 500, `"error":"internal server error"`},
-		{"empty budgets", "GET", "/api/budgets", "", nil, 200, "[]"},
-		{"empty transactions", "GET", "/api/transactions", "", nil, 200, "[]"},
-		{"bad period", "GET", "/api/reports/summary?from=2026-02-01&to=2026-01-01", "", nil, 400, "from must not be after to"},
-		{"method", "DELETE", "/api/budgets", "", nil, 405, "method not allowed"},
-		{"unknown route", "GET", "/api/missing", "", nil, 404, "not found"},
+		{"ping", "/ping", "GET", "", "", nil, 200, "pong"},
+		{"unauthorized", "/api/transactions", "POST", "", "", nil, 401, "UNAUTHENTICATED"},
+		{"expired", "/api/transactions", "POST", expired, "", nil, 401, "UNAUTHENTICATED"},
+		{"success", "/api/transactions", "POST", token, `{"amount":"500.00"}`, nil, 201, `"id":"23"`},
+		{"unknown owner field", "/api/transactions", "POST", token, `{"owner_id":"wrong"}`, nil, 400, "INVALID_ARGUMENT"},
+		{"reject number amount", "/api/transactions", "POST", token, `{"amount":500}`, nil, 400, "INVALID_ARGUMENT"},
+		{"null", "/api/transactions", "POST", token, "null", nil, 400, "INVALID_ARGUMENT"},
+		{"budget", "/api/transactions", "POST", token, "{}", conflict, 409, `"remaining":"260.00"`},
+		{"forbidden", "/api/transactions", "POST", token, "{}", status.Error(codes.PermissionDenied, "private data"), 403, "FORBIDDEN"},
+		{"offline", "/api/transactions", "POST", token, "{}", status.Error(codes.Unavailable, "private data"), 503, "UNAVAILABLE"},
+		{"timeout", "/api/transactions", "POST", token, "{}", status.Error(codes.DeadlineExceeded, "private data"), 504, "TIMEOUT"},
+		{"internal", "/api/transactions", "POST", token, "{}", status.Error(codes.Internal, "private data"), 500, "INTERNAL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := &stubLedger{err: tc.serviceErr}
-			h := New(service, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
-			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-			request.Header.Set("Content-Type", "application/json")
-			response := httptest.NewRecorder()
-			h.ServeHTTP(response, request)
-			if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.contains) {
-				t.Fatalf("got %d %s; want %d containing %q", response.Code, response.Body, tc.status, tc.contains)
-			}
-			if got := response.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
-				t.Fatalf("Content-Type = %q", got)
-			}
-			if strings.Contains(response.Body.String(), "private database details") {
-				t.Fatal("internal error was exposed to the client")
-			}
-		})
-	}
-}
-
-func TestPingAndLogging(t *testing.T) {
-	var logs bytes.Buffer
-	h := New(&stubLedger{}, func(context.Context) error { return nil }, slog.New(slog.NewTextHandler(&logs, nil)), 2*time.Second)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ping", nil))
-	if w.Code != 200 || w.Body.String() != "pong" {
-		t.Fatalf("ping: %d %s", w.Code, w.Body)
-	}
-	for _, field := range []string{"method=GET", "path=/ping", "duration="} {
-		if !strings.Contains(logs.String(), field) {
-			t.Fatalf("missing %s in request log: %s", field, logs.String())
-		}
-	}
-}
-
-func TestRejectMalformedJSONBeforeStorage(t *testing.T) {
-	for _, body := range []string{
-		`{`,
-		`{"category":"food","limit":1.001}`,
-		`{"category":"food","limit":100,"unknown":true}`,
-		`{"category":"food","limit":100} {}`,
-	} {
-		t.Run(body, func(t *testing.T) {
-			s := &stubLedger{}
-			h := New(s, func(context.Context) error { return nil }, slog.Default(), 2*time.Second)
-			r := httptest.NewRequest(http.MethodPost, "/api/budgets", strings.NewReader(body))
+			handler := New(nil, ledgerStub{err: tc.err}, verifier, log, time.Second)
+			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			r.Header.Set("Content-Type", "application/json")
+			if tc.token != "" {
+				r.Header.Set("Authorization", "Bearer "+tc.token)
+			}
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code != 400 || s.calls != 0 {
-				t.Fatalf("status %d, storage calls %d", w.Code, s.calls)
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.contains) || strings.Contains(w.Body.String(), "private data") {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			if w.Code >= 400 {
+				var body struct {
+					RequestID string `json:"request_id"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.RequestID == "" ||
+					body.RequestID != w.Header().Get("X-Request-ID") {
+					t.Fatalf("bad request id: %s, %v", w.Body, err)
+				}
 			}
 		})
-	}
-}
-
-func TestHealthAndContentType(t *testing.T) {
-	h := New(&stubLedger{}, func(context.Context) error { return errors.New("connection lost") }, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
-	for _, tc := range []struct {
-		method, path string
-		status       int
-	}{{"GET", "/healthz", 503}, {"POST", "/api/budgets", 415}} {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}")))
-		if w.Code != tc.status {
-			t.Fatalf("got %d, want %d", w.Code, tc.status)
-		}
 	}
 }

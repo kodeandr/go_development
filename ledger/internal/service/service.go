@@ -3,91 +3,124 @@ package service
 import (
 	"context"
 	"log/slog"
-	"math/big"
-	"strings"
-	"time"
 
 	"github.com/kodeandr/go_development/ledger/domain"
 )
 
+type OwnerTx interface {
+	FindExpense(ctx context.Context, key string) (domain.Transaction, bool, error)
+	FindBudget(ctx context.Context, category, month string) (domain.Budget, bool, error)
+	Spent(ctx context.Context, category, month string) (domain.Money, error)
+	PutBudget(ctx context.Context, budget domain.Budget) error
+	InsertExpense(ctx context.Context, expense domain.Transaction, key string) (int64, error)
+	AdvanceVersion(ctx context.Context) error
+	BindImport(ctx context.Context, key string, digest []byte) error
+}
+
+type Store interface {
+	WithOwner(ctx context.Context, owner string, apply func(OwnerTx) error) error
+	Budgets(ctx context.Context, owner, month string) ([]domain.Budget, error)
+	Expenses(ctx context.Context, owner string, period domain.Period) ([]domain.Transaction, error)
+	Version(ctx context.Context, owner string) (int64, error)
+	ReportSnapshot(ctx context.Context, owner string, period domain.Period) (int64, []domain.Budget, []domain.MonthlySpending, error)
+}
+
 type ReportCache interface {
-	ReportKey(ctx context.Context, from, to string) (string, error)
-	Get(ctx context.Context, key string, report *domain.ReportSummary) (bool, error)
-	Set(ctx context.Context, key string, report domain.ReportSummary) error
-	InvalidateReports(ctx context.Context) error
+	Get(ctx context.Context, key string) (domain.ReportSummary, bool, error)
+	Set(ctx context.Context, key string, value domain.ReportSummary) error
 }
 
 type Service struct {
-	budgets      domain.BudgetRepository
-	expenses     domain.ExpenseRepository
-	transactions domain.CategoryTransactions
-	cache        ReportCache
-	log          *slog.Logger
+	store Store
+	cache ReportCache
+	log   *slog.Logger
 }
 
-func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository, transactions domain.CategoryTransactions, cache ReportCache, log *slog.Logger) *Service {
-	return &Service{budgets: budgets, expenses: expenses, transactions: transactions, cache: cache, log: log}
+func New(store Store, cache ReportCache, log *slog.Logger) *Service {
+	return &Service{store: store, cache: cache, log: log}
 }
 
-func (s *Service) SetBudget(ctx context.Context, budget domain.Budget) (domain.Budget, error) {
-	budget.Category = strings.TrimSpace(budget.Category)
-	if err := budget.Validate(); err != nil {
-		return domain.Budget{}, err
-	}
-	err := s.transactions.WithinCategory(ctx, budget.Category, func(budgets domain.BudgetRepository, _ domain.ExpenseRepository) error {
-		return budgets.Upsert(ctx, budget)
-	})
-	if err != nil {
-		return domain.Budget{}, err
-	}
-	return budget, nil
-}
-
-func (s *Service) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	return s.budgets.ListBudgets(ctx)
-}
-
-func (s *Service) AddTransaction(ctx context.Context, expense *domain.Transaction) error {
-	if expense == nil {
-		return &domain.ValidationError{Message: "transaction is required"}
-	}
-	expense.Category = strings.TrimSpace(expense.Category)
-	if err := expense.Validate(); err != nil {
-		return err
-	}
-
-	var id int64
-	err := s.transactions.WithinCategory(ctx, expense.Category, func(budgets domain.BudgetRepository, expenses domain.ExpenseRepository) error {
-		budget, found, err := budgets.FindByCategory(ctx, expense.Category)
+func (s *Service) SetBudget(ctx context.Context, owner string, budget domain.Budget) (bool, error) {
+	var created bool
+	err := s.store.WithOwner(ctx, owner, func(tx OwnerTx) error {
+		_, exists, err := tx.FindBudget(ctx, budget.CategoryKey, budget.Month)
 		if err != nil {
 			return err
 		}
-		if found {
-			spent, err := expenses.SumByCategory(ctx, expense.Category)
+		spent, err := tx.Spent(ctx, budget.CategoryKey, budget.Month)
+		if err != nil {
+			return err
+		}
+		if err := domain.CheckBudget(budget.Limit, spent); err != nil {
+			return err
+		}
+		if err := tx.PutBudget(ctx, budget); err != nil {
+			return err
+		}
+		created = !exists
+		return tx.AdvanceVersion(ctx)
+	})
+	return created, err
+}
+
+func (s *Service) AddExpense(ctx context.Context, owner string, expense domain.Transaction, key string) (domain.Transaction, bool, error) {
+	if err := domain.ValidateKey(key, false); err != nil {
+		return domain.Transaction{}, false, err
+	}
+	if key != "" {
+		key = "expense:" + key
+	}
+	return s.addExpense(ctx, owner, expense, key)
+}
+
+func (s *Service) addExpense(ctx context.Context, owner string, expense domain.Transaction, operationKey string) (domain.Transaction, bool, error) {
+	var replayed bool
+	err := s.store.WithOwner(ctx, owner, func(tx OwnerTx) error {
+		if operationKey != "" {
+			record, found, err := tx.FindExpense(ctx, operationKey)
 			if err != nil {
 				return err
 			}
-			allowedBeforePurchase := big.NewInt(int64(budget.Limit - expense.Amount))
-			if spent.Cmp(allowedBeforePurchase) > 0 {
-				return domain.ErrBudgetExceeded
+			if found {
+				if !record.SamePurchase(expense) {
+					return domain.ErrKeyConflict
+				}
+				expense, replayed = record, true
+				return nil
 			}
 		}
-		id, err = expenses.Insert(ctx, *expense)
-		return err
+		month := expense.Date[:7]
+		budget, hasBudget, err := tx.FindBudget(ctx, expense.CategoryKey, month)
+		if err != nil {
+			return err
+		}
+		if hasBudget {
+			spent, err := tx.Spent(ctx, expense.CategoryKey, month)
+			if err != nil {
+				return err
+			}
+			if err := domain.CheckExpense(budget.Limit, spent, expense.Amount); err != nil {
+				return err
+			}
+		}
+		expense.ID, err = tx.InsertExpense(ctx, expense, operationKey)
+		if err != nil {
+			return err
+		}
+		return tx.AdvanceVersion(ctx)
 	})
-	if err != nil {
-		return err
-	}
-
-	expense.ID = id
-	cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	if err := s.cache.InvalidateReports(cacheCtx); err != nil {
-		s.log.Warn("could not invalidate report cache; old entries expire in 30s", "error", err)
-	}
-	return nil
+	return expense, replayed, err
 }
 
-func (s *Service) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
-	return s.expenses.ListExpenses(ctx)
+func (s *Service) Budgets(ctx context.Context, owner, month string) ([]domain.Budget, error) {
+	if month != "" {
+		if _, err := domain.ParseMonth(month); err != nil {
+			return nil, err
+		}
+	}
+	return s.store.Budgets(ctx, owner, month)
+}
+
+func (s *Service) Expenses(ctx context.Context, owner string, period domain.Period) ([]domain.Transaction, error) {
+	return s.store.Expenses(ctx, owner, period)
 }

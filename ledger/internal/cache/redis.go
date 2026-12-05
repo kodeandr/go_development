@@ -4,73 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/kodeandr/go_development/ledger/domain"
 	"github.com/redis/go-redis/v9"
 )
 
-const ReportTTL = 30 * time.Second
+type Redis struct{ Client *redis.Client }
 
-type Cache struct {
-	client *redis.Client
-	prefix string
-}
-
-func Open(ctx context.Context, options *redis.Options, prefix string) (*Cache, error) {
-	client := redis.NewClient(options)
-	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if err := client.Ping(pingCtx).Err(); err != nil {
-		client.Close()
-		return nil, fmt.Errorf("Redis is unavailable; check REDIS_ADDR, REDIS_DB and REDIS_PASSWORD: %w", err)
-	}
-	return New(client, prefix), nil
-}
-
-func New(client *redis.Client, prefix string) *Cache {
-	return &Cache{client: client, prefix: prefix}
-}
-
-func (c *Cache) Close() error { return c.client.Close() }
-
-func (c *Cache) Ping(ctx context.Context) error { return c.client.Ping(ctx).Err() }
-
-func (c *Cache) ReportKey(ctx context.Context, from, to string) (string, error) {
-	version, err := c.client.Get(ctx, c.prefix+"report:version").Result()
+func (r Redis) Get(ctx context.Context, key string) (domain.ReportSummary, bool, error) {
+	value, err := r.Client.Get(ctx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
-		version = "0"
-	} else if err != nil {
-		return "", err
-	}
-	return c.prefix + "report:summary:" + from + ":" + to + ":" + version, nil
-}
-
-func (c *Cache) Get(ctx context.Context, key string, result *domain.ReportSummary) (bool, error) {
-	data, err := c.client.Get(ctx, key).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return false, nil
+		return domain.ReportSummary{}, false, nil
 	}
 	if err != nil {
-		return false, err
+		return domain.ReportSummary{}, false, err
 	}
-	if err := json.Unmarshal(data, result); err != nil {
-		return false, fmt.Errorf("decode cached report: %w", err)
-	}
-	return true, nil
+	var report domain.ReportSummary
+	err = json.Unmarshal(value, &report)
+	return report, err == nil, err
 }
 
-func (c *Cache) Set(ctx context.Context, key string, value domain.ReportSummary) error {
-	data, err := json.Marshal(value)
+func (r Redis) Set(ctx context.Context, key string, report domain.ReportSummary) error {
+	data, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
-	return c.client.Set(ctx, key, data, ReportTTL).Err()
-}
-
-// Старые ключи удалит TTL. Версия не даёт запросу, начатому до записи расхода,
-// снова положить устаревший отчёт под актуальным ключом.
-func (c *Cache) InvalidateReports(ctx context.Context) error {
-	return c.client.Incr(ctx, c.prefix+"report:version").Err()
+	return r.Client.Set(ctx, key, data, 5*time.Minute).Err()
 }

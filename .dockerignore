@@ -7,3 +7,10 @@
 coverage.out
 cover.out
 cover.html
+
+examples
+sheets
+scripts
+docs
+README.md
+**/*.env

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><base target="_top">
+<style>
+  body { font: 14px system-ui; margin: 18px; }
+  label { display: block; margin: 0 0 12px; }
+  input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; }
+  output { display: block; margin-top: 10px; }
+</style></head>
+<body>
+<form id="login">
+  <label>Почта <input type="email" name="email" autocomplete="username" required></label>
+  <label>Пароль <input type="password" name="password" autocomplete="current-password" required></label>
+  <label><input type="checkbox" name="register"> Зарегистрировать новый аккаунт</label>
+  <button>Войти</button>
+  <output aria-live="polite"></output>
+</form>
+<script>
+  const form = document.getElementById('login');
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const button = form.querySelector('button');
+    const output = form.querySelector('output');
+    button.disabled = true;
+    output.textContent = 'Вход…';
+    google.script.run.withSuccessHandler(message => {
+      form.elements.password.value = '';
+      output.textContent = message;
+      google.script.host.close();
+    }).withFailureHandler(error => {
+      output.textContent = error.message;
+      button.disabled = false;
+    }).signInCashcraft(form.elements.email.value, form.elements.password.value, form.elements.register.checked);
+  });
+</script>
+</body>
+</html>
