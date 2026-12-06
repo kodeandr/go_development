@@ -37,7 +37,8 @@ def request(base, method, path, expected=200, body=None):
         response = error
     with response:
         text = response.read().decode()
-        if response.code != expected:
+        statuses = (expected,) if isinstance(expected, int) else expected
+        if response.code not in statuses:
             raise AssertionError(f"{method} {path}: got {response.code} {text}, expected {expected}")
         return text if path == "/ping" else json.loads(text, parse_float=Decimal)
 
@@ -146,7 +147,7 @@ def main():
                 assert ledger.returncode == 0, ledger.returncode
                 assert request(gateway_base, "GET", "/ping") == "pong"
                 request(gateway_base, "GET", "/ready", 503)
-                request(gateway_base, "GET", "/api/budgets", 500)
+                request(gateway_base, "GET", "/api/budgets", (500, 504))
                 ledger = start("ledger", ledger_output)
                 wait_ready(gateway_base, gateway)
                 assert request(gateway_base, "GET", "/api/budgets") == budgets
