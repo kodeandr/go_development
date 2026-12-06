@@ -18,8 +18,7 @@ Cashcraft хранит бюджеты и расходы в PostgreSQL и кеш�
 При старте Gateway вызывает `ledger.Open(ctx, logger)` и получает интерфейс
 `ledger.Service` и функцию закрытия ресурсов. После успешного вызова
 `defer closeFn()` освобождает подключения при завершении процесса.
-Обработчики получают интерфейс с пятью операциями API и функцию проверки
-подключений. Сервис и PostgreSQL-репозитории зависят от контрактов домена.
+Обработчики получают интерфейс API и функцию проверки подключений. Сервис и PostgreSQL-репозитории зависят от контрактов домена.
 
 Проверка лимита выполняется в сервисе. Он читает бюджет и сумму расходов
 через репозитории, привязанные к одной транзакции категории. При отказе
@@ -30,54 +29,99 @@ Cashcraft хранит бюджеты и расходы в PostgreSQL и кеш�
 из файла и обслуживает `/healthz` на порту 8081. HTTP-операции с бюджетами,
 расходами и отчётами доступны через Gateway на порту 8080.
 
-## Быстрый запуск
+## Запуск в Docker Compose
 
-Нужны Go 1.23 или новее, Docker с Compose v2 и `make`. Для сквозного сценария
-дополнительно нужен Python 3. Команды выполняются из корня репозитория.
+Выполняйте команды из корня репозитория. Для сборки нужен Docker с Compose v2.
+Миграции запускаются с хоста через Go 1.23 или новее и Goose.
+
+Сначала запустите хранилища и дождитесь их готовности.
 
 ```bash
-cp .env.example .env
-set -a
-. ./.env
-set +a
-make deps
+docker compose up -d --wait db redis
+docker compose ps
+```
+
+Установите Goose v3.24.3 и примените миграции. С настройками по умолчанию
+подойдёт DSN из `Makefile`, который указывает на порт PostgreSQL на хосте.
+
+```bash
 make tools
-make up
 make migrate-up
 ```
 
-`make tools` устанавливает Goose v3.24.3 в `.bin/goose` с драйвером PostgreSQL.
-`make up` дожидается успешных healthcheck PostgreSQL 16 и Redis 7. Миграции
-применяются **до** запуска приложений.
+В PowerShell тот же шаг можно выполнить через Go.
 
-Первый терминал:
-
-```bash
-set -a; . ./.env; set +a
-make run-ledger
+```powershell
+go run -tags "no_clickhouse no_libsql no_mssql no_mysql no_sqlite3 no_vertica no_ydb" github.com/pressly/goose/v3/cmd/goose@v3.24.3 -dir ./ledger/migrations postgres "postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable" up
 ```
 
-Второй терминал, также из корня репозитория:
+После миграций соберите и запустите Gateway.
 
 ```bash
-set -a; . ./.env; set +a
-make run-gateway
+docker compose up -d --build --wait gateway
+docker compose ps
+docker compose exec -T gateway wget -Y off -qO- http://127.0.0.1:8080/ping
+curl -fsS http://localhost:8080/ping
 ```
 
-Успешные подключения журналируются: `connected to PostgreSQL` и
-`connected to Redis`. При недоступных зависимостях или отсутствии миграций
-приложение завершится с понятной ошибкой и ненулевым кодом.
+В `docker compose ps` у Gateway должен быть статус `healthy`. Обе проверки
+`/ping` возвращают `pong`. Эндпоинт `/healthz` дополнительно проверяет
+подключения к PostgreSQL и Redis. В PowerShell используйте `curl.exe`.
+
+| Настройка | По умолчанию и назначение |
+| --- | --- |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, `postgres`, `cashapp`. Используются при инициализации тома и передаются Gateway как `DB_USER`, `DB_PASS`, `DB_NAME`. |
+| `DATABASE_URL` | DSN Goose и локального запуска Go. Например, `postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable`. При смене реквизитов в Compose укажите соответствующий DSN и для миграций. |
+| `DB_HOST`, `DB_PORT`, `DB_SSLMODE` | В контейнере Gateway заданы `db`, `5432`, `disable`. Ledger собирает из этих переменных DSN. |
+| `REDIS_ADDR`, `REDIS_DB`, `REDIS_KEY_PREFIX` | В Compose используются `redis:6379`, БД `0` и префикс `cashcraft:`. С хоста Redis доступен на `localhost:6379`. |
+| `GATEWAY_ADDR`, `GATEWAY_HOST_PORT` | Gateway слушает `:8080` в контейнере. Порт на хосте по умолчанию `8080`, его можно изменить. |
+| `GATEWAY_REQUEST_TIMEOUT` | `2s`. Положительная длительность Go для HTTP-запроса. |
+
+При необходимости скопируйте `.env.example` в `.env`. Compose использует
+этот файл для подстановки значений. При запуске Go и Goose с хоста экспортируйте
+переменные в окружение своего терминала.
+
+### Сборка и запуск через Docker
+
+Оба образа собираются из корня репозитория. Gateway нужен соседний модуль
+`ledger`, на который указывает локальный `replace`. В Alpine копируется
+только бинарник приложения. Compose запускает Gateway, PostgreSQL и Redis.
+Код Ledger работает внутри процесса Gateway.
 
 ```bash
-curl -i http://localhost:8080/ping
-# 200, тело: pong
-curl -i http://localhost:8080/healthz
-# 200, тело: {"status":"ok"}
+docker build -f gateway/Dockerfile -t cashcraft-gateway:local .
+docker build -f ledger/Dockerfile -t cashcraft-ledger:local .
 ```
 
-Независимый запуск модулей: `cd ledger && go run ./cmd/ledger` и
-`cd gateway && go run .`. Оба процесса должны получить одинаковые настройки
-подключений. Go не загружает `.env` автоматически.
+Если Go-модули загружаются через прокси с собственным доверенным CA, передайте
+PEM-файл сборщику. Compose использует готовый образ при запуске
+`docker compose up -d --no-build --wait gateway`.
+
+```bash
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -f gateway/Dockerfile -t cashcraft-gateway:local .
+```
+
+Для отдельной проверки `docker run` остановите основной стенд командой
+`docker compose down`, затем запустите хранилища в отдельном проекте.
+Команды используют учебные настройки PostgreSQL по умолчанию.
+
+```bash
+docker compose -p cashcraft-dz11 up -d --wait db redis
+make migrate-up
+docker run --rm -d --name cashcraft-gateway-check \
+  --network cashcraft-dz11_default -p 8080:8080 \
+  -e DB_HOST=db -e REDIS_ADDR=redis:6379 cashcraft-gateway:local
+curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://localhost:8080/ping
+docker stop cashcraft-gateway-check
+docker compose -p cashcraft-dz11 down
+```
+
+### Локальный запуск Go
+
+Экспортируйте настройки из `.env.example`, затем выполните `make up`,
+`make tools` и `make migrate-up`. В разных терминалах запустите
+`make run-ledger` и `make run-gateway`. `make up` поднимает PostgreSQL
+и Redis. Оба процесса Go подключаются к ним по адресам хоста.
 
 ## Миграции
 
@@ -112,6 +156,7 @@ curl -i -X POST http://localhost:8080/api/budgets \
 curl -i -X POST http://localhost:8080/api/transactions \
   -H 'Content-Type: application/json' \
   -d '{"amount":1250.50,"category":"Продукты","description":"Покупка в магазине","date":"2026-01-15"}'
+curl -sS http://localhost:8080/api/budgets
 curl -sS http://localhost:8080/api/transactions
 ```
 
@@ -214,13 +259,14 @@ Gateway задаёт общий лимит `2s` на обработку кажд
 Для проверки запустите Gateway с коротким таймаутом и свежим префиксом кеша.
 
 ```bash
-GATEWAY_REQUEST_TIMEOUT=50ms REDIS_KEY_PREFIX="cashcraft:timeout:$(date +%s):" make run-gateway
+GATEWAY_REQUEST_TIMEOUT=50ms REDIS_KEY_PREFIX="cashcraft:timeout:$(date +%s):" \
+  docker compose up -d --force-recreate --wait gateway
 ```
 
 В отдельном терминале подключитесь к локальной тестовой БД.
 
 ```bash
-docker compose exec postgres psql -U postgres -d cashapp
+docker compose exec db psql -U postgres -d cashapp
 ```
 
 В сессии PostgreSQL оставьте открытой транзакцию с блокировкой таблицы.
@@ -238,7 +284,8 @@ curl -i 'http://localhost:8080/api/reports/summary?from=2026-02-01&to=2026-02-28
 
 В логе Gateway появится `report calculation stopped` с причиной отмены.
 Выполните `ROLLBACK` в сессии PostgreSQL, перезапустите Gateway с обычным
-таймаутом и повторите запрос. Ожидается `200`. У короткого запроса таймаут
+таймаутом через `docker compose up -d --force-recreate --wait gateway` и
+повторите запрос. Ожидается `200`. У короткого запроса таймаут
 может наступить раньше первого тика heartbeat.
 
 ## Правила и хранение
@@ -329,5 +376,6 @@ make smoke
 ## Остановка
 
 `Ctrl+C` или `SIGTERM` корректно завершает HTTP-сервер и закрывает подключения.
-`make down` останавливает контейнеры, сохраняя PostgreSQL в именованном volume.
+`docker compose down` или `make down` останавливает стенд и сохраняет данные
+PostgreSQL в именованном томе `postgres_data`.
 `docker compose down -v` также удалит volume и все данные учебной БД.
