@@ -1,3 +1,5 @@
+name: cashcraft-hw12
+
 services:
   db:
     image: postgres:16-alpine
@@ -6,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: ${POSTGRES_DB:-cashapp}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -18,21 +20,33 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       timeout: 3s
       retries: 20
 
-  gateway:
-    image: cashcraft-gateway:local
+  migrate:
     build:
-      context: .
-      dockerfile: gateway/Dockerfile
-    ports:
-      - "${GATEWAY_HOST_PORT:-8080}:8080"
+      context: ./ledger
+      target: migrate
     environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: ${COMPOSE_DATABASE_URL:-host=db port=5432 sslmode=disable}
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      PGDATABASE: ${POSTGRES_DB:-cashapp}
+    command: ["up"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  ledger:
+    build:
+      context: ./ledger
+    environment:
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
       DB_HOST: db
       DB_PORT: "5432"
       DB_USER: ${POSTGRES_USER:-postgres}
@@ -42,18 +56,35 @@ services:
       REDIS_ADDR: redis:6379
       REDIS_DB: "${REDIS_DB:-0}"
       REDIS_KEY_PREFIX: "${REDIS_KEY_PREFIX:-cashcraft:}"
+      LEDGER_LISTEN_ADDR: ":50051"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_HOST_PORT:-8080}:8080"
+    environment:
+      LEDGER_ADDR: ${LEDGER_COMPOSE_ADDR:-ledger:50051}
       GATEWAY_ADDR: ":8080"
       GATEWAY_REQUEST_TIMEOUT: ${GATEWAY_REQUEST_TIMEOUT:-2s}
     depends_on:
       db:
         condition: service_healthy
-      redis:
-        condition: service_healthy
+      ledger:
+        condition: service_started
     healthcheck:
-      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:8080/ping"]
+      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:8080/ready"]
       interval: 2s
       timeout: 3s
-      retries: 10
+      retries: 15
 
 volumes:
   postgres_data:

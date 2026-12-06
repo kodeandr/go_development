@@ -39,7 +39,7 @@ def request(base, method, path, expected=200, body=None):
         text = response.read().decode()
         if response.code != expected:
             raise AssertionError(f"{method} {path}: got {response.code} {text}, expected {expected}")
-        return json.loads(text, parse_float=Decimal)
+        return text if path == "/ping" else json.loads(text, parse_float=Decimal)
 
 
 def wait_ready(base, process):
@@ -48,7 +48,7 @@ def wait_ready(base, process):
         if process.poll() is not None:
             raise RuntimeError(f"service exited with code {process.returncode}")
         try:
-            if request(base, "GET", "/healthz") == {"status": "ok"}:
+            if request(base, "GET", "/ready") == {"status": "ok"}:
                 return
         except (OSError, AssertionError):
             pass
@@ -68,84 +68,99 @@ def stop(process):
         raise RuntimeError("service failed to shut down gracefully")
 
 
+def verify_api(base, category, today):
+    assert request(base, "GET", "/ping") == "pong"
+    assert request(base, "GET", "/ready") == {"status": "ok"}
+    for limit in (500, 1000):
+        request(base, "POST", "/api/budgets", 201, {"category": category, "limit": limit})
+    budgets = request(base, "GET", "/api/budgets")
+    saved = [b for b in budgets if b["category"] == category]
+    assert len(saved) == 1 and saved[0]["limit"] == 1000, saved
+
+    entry = {"category": category, "description": "smoke test", "date": today}
+    tx = request(base, "POST", "/api/transactions", 201, dict(entry, amount=600))
+    assert tx["id"] > 0, tx
+    error = request(base, "POST", "/api/transactions", 409, dict(entry, amount=500))
+    assert error == {"error": "budget exceeded"}, error
+    request(base, "POST", "/api/transactions", 400, dict(entry, amount=0))
+    summary = request(base, "POST", "/api/transactions/bulk?workers=4", 200, [
+        dict(entry, amount=100), dict(entry, amount=1, date="2026-02-30"),
+    ])
+    assert summary["accepted"] == 1 and summary["rejected"] == 1, summary
+    assert len(summary["errors"]) == 1 and summary["errors"][0]["index"] == 1, summary
+
+    rows = request(base, "GET", "/api/transactions")
+    saved_rows = [row for row in rows if row["category"] == category]
+    assert len(saved_rows) == 2 and saved_rows[1]["id"] == tx["id"], saved_rows
+    assert sum(row["amount"] for row in saved_rows) == 700, saved_rows
+
+    report_path = f"/api/reports/summary?from={today}&to={today}"
+    report = request(base, "GET", report_path)
+    assert report == request(base, "GET", report_path), report
+    totals = {item["category"]: item["amount"] for item in report["by_category"]}
+    assert totals[category] == 700, totals
+    print(f"PASS: budget, HTTP 400/409, mixed bulk, report: 700.00 ({category})")
+    return budgets, rows, report_path, report
+
+
 def main():
+    category = f"smoke-{time.time_ns()}"
+    today = date.today().isoformat()
+    api_url = os.environ.get("API_URL")
+    if api_url:
+        verify_api(api_url.rstrip("/"), category, today)
+        return
+
     ledger = gateway = None
     ledger_port, gateway_port = free_port(), free_port()
     while gateway_port == ledger_port:
         gateway_port = free_port()
-    ledger_base = f"http://127.0.0.1:{ledger_port}"
     gateway_base = f"http://127.0.0.1:{gateway_port}"
     env = os.environ.copy()
     env.update({
+        "LEDGER_LISTEN_ADDR": f"127.0.0.1:{ledger_port}",
         "LEDGER_ADDR": f"127.0.0.1:{ledger_port}",
         "GATEWAY_ADDR": f"127.0.0.1:{gateway_port}",
         "REDIS_DB": env.get("SMOKE_REDIS_DB", "15"),
     })
-    category = f"smoke-{time.time_ns()}"
-    today = date.today().isoformat()
     with tempfile.TemporaryDirectory(prefix="cashcraft-smoke-") as tmp:
         ledger_log = Path(tmp) / "ledger.log"
         gateway_log = Path(tmp) / "gateway.log"
         with ledger_log.open("w") as ledger_output, gateway_log.open("w") as gateway_output:
-            def start_ledger():
-                return subprocess.Popen([str(ROOT / ".bin/ledger")], cwd=ROOT, env=env, stdout=ledger_output, stderr=subprocess.STDOUT)
+            def start(name, output):
+                return subprocess.Popen(
+                    [str(ROOT / ".bin" / name)], cwd=ROOT, env=env,
+                    stdout=output, stderr=subprocess.STDOUT,
+                )
 
             try:
-                ledger = start_ledger()
-                wait_ready(ledger_base, ledger)
-                gateway = subprocess.Popen([str(ROOT / ".bin/gateway")], cwd=ROOT, env=env, stdout=gateway_output, stderr=subprocess.STDOUT)
+                ledger = start("ledger", ledger_output)
+                gateway = start("gateway", gateway_output)
                 wait_ready(gateway_base, gateway)
-                for limit in (50, 100):
-                    request(gateway_base, "POST", "/api/budgets", 201, {"category": category, "limit": limit})
-                budgets = request(gateway_base, "GET", "/api/budgets")
-                saved = [b for b in budgets if b["category"] == category]
-                assert len(saved) == 1 and saved[0]["limit"] == 100, saved
-
-                ids = []
-                for amount in (60.10, 39.90):
-                    tx = request(gateway_base, "POST", "/api/transactions", 201, {
-                        "amount": amount, "category": category, "description": "smoke test", "date": today,
-                    })
-                    assert tx["id"] > 0, tx
-                    ids.append(tx["id"])
-                error = request(gateway_base, "POST", "/api/transactions", 409, {
-                    "amount": 0.01, "category": category, "date": today,
-                })
-                assert error == {"error": "budget exceeded"}, error
-                request(gateway_base, "POST", "/api/transactions", 400, {
-                    "amount": 0, "category": category, "date": today,
-                })
-                rows = request(gateway_base, "GET", "/api/transactions")
-                saved_rows = [tx for tx in rows if tx["category"] == category]
-                assert [tx["id"] for tx in saved_rows] == list(reversed(ids)), saved_rows
-                assert sum(tx["amount"] for tx in saved_rows) == 100, saved_rows
-                print("PASS: budget upsert, transaction IDs, exact limit, HTTP 409 without insert, validation, lists")
-
-                report_path = f"/api/reports/summary?from={today}&to={today}"
-                first = request(gateway_base, "GET", report_path)
-                second = request(gateway_base, "GET", report_path)
-                assert first == second, (first, second)
-                totals = {item["category"]: item["amount"] for item in first["by_category"]}
-                assert totals[category] == 100, totals
-                logs = gateway_log.read_text()
+                budgets, rows, report_path, report = verify_api(gateway_base, category, today)
+                logs = ledger_log.read_text()
                 assert "cache=miss" in logs and "cache=hit" in logs, logs
-                print("PASS: report aggregation, Redis cache miss -> hit")
+                print("PASS: Ledger report cache miss -> hit")
 
                 stop(ledger)
                 assert ledger.returncode == 0, ledger.returncode
-                ledger = start_ledger()
-                wait_ready(ledger_base, ledger)
-                assert request(gateway_base, "GET", "/api/budgets") == budgets
-                assert request(gateway_base, "GET", "/api/transactions") == rows
-                print("PASS: budgets and transactions survived a standalone Ledger restart")
-                stop(gateway)
-                assert gateway.returncode == 0, gateway.returncode
-                gateway = subprocess.Popen([str(ROOT / ".bin/gateway")], cwd=ROOT, env=env, stdout=gateway_output, stderr=subprocess.STDOUT)
+                assert request(gateway_base, "GET", "/ping") == "pong"
+                request(gateway_base, "GET", "/ready", 503)
+                request(gateway_base, "GET", "/api/budgets", 500)
+                ledger = start("ledger", ledger_output)
                 wait_ready(gateway_base, gateway)
                 assert request(gateway_base, "GET", "/api/budgets") == budgets
                 assert request(gateway_base, "GET", "/api/transactions") == rows
-                print("PASS: Gateway and its imported Ledger instance restarted; all data retained in PostgreSQL")
-                print(f"Test data retained in PostgreSQL; category: {category}")
+                assert request(gateway_base, "GET", report_path) == report
+                print("PASS: Gateway readiness, gRPC reconnection, data retained after Ledger restart")
+
+                stop(gateway)
+                assert gateway.returncode == 0, gateway.returncode
+                gateway = start("gateway", gateway_output)
+                wait_ready(gateway_base, gateway)
+                assert request(gateway_base, "GET", "/api/budgets") == budgets
+                assert request(gateway_base, "GET", "/api/transactions") == rows
+                print("PASS: data retained after Gateway restart")
             except Exception:
                 print("Ledger log:\n" + ledger_log.read_text(), file=sys.stderr)
                 print("Gateway log:\n" + gateway_log.read_text(), file=sys.stderr)

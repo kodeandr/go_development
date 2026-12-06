@@ -14,7 +14,6 @@ type Config struct {
 	RedisDB        int
 	RedisPassword  string
 	RedisKeyPrefix string
-	ListenAddr     string
 }
 
 func Load() (Config, error) {
@@ -23,7 +22,6 @@ func Load() (Config, error) {
 		RedisAddr:      env("REDIS_ADDR", "localhost:6379"),
 		RedisPassword:  os.Getenv("REDIS_PASSWORD"),
 		RedisKeyPrefix: env("REDIS_KEY_PREFIX", "cashcraft:"),
-		ListenAddr:     env("LEDGER_ADDR", ":8081"),
 	}
 	if c.DatabaseURL == "" {
 		dsn := url.URL{

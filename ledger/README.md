@@ -19,9 +19,9 @@ PostgreSQL и Redis. Публичная фабрика `ledger.Open` возвр�
 | `REDIS_DB` | `0` | Номер БД Redis |
 | `REDIS_PASSWORD` | пустая строка | Пароль, если требуется |
 | `REDIS_KEY_PREFIX` | `cashcraft:` | Пространство ключей кеша |
-| `LEDGER_ADDR` | `:8081` | Адрес диагностического HTTP-сервера |
+| `LEDGER_LISTEN_ADDR` | `:50051` | Адрес gRPC-сервера |
 
-Настройки получает процесс, в котором вызван `ledger.Open`, в том числе Gateway.
+Настройки читает процесс Ledger.
 Go не читает `.env` автоматически. Реальные пароли и DSN в Git не добавляются.
 Файлы `.env.example` и `docker-compose.yml` содержат только локальные учебные настройки.
 
@@ -55,9 +55,9 @@ Compose создаёт БД `cashapp` при инициализации ново
 останавливает запуск. Пул: 10 open, 5 idle, срок жизни соединения 30 минут,
 максимальный простой 5 минут.
 
-Отдельная команда `go run ./ledger/cmd/ledger` выводит `Ledger service started`
-и обслуживает `GET /healthz`. Это диагностический запуск пакета; Gateway
-не обращается к нему по сети, а создаёт собственный экземпляр того же Ledger.
+Команда `go run ./ledger/cmd/ledger` регистрирует `LedgerService` и
+`grpc.health.v1.Health`. При `SIGTERM` сервер даёт активным RPC до восьми
+секунд на завершение, затем закрывает PostgreSQL и Redis.
 
 ## Бюджеты из файла
 
@@ -107,7 +107,7 @@ curl -sS 'http://localhost:8080/api/reports/summary?from=2026-01-01&to=2026-01-3
 curl -sS 'http://localhost:8080/api/reports/summary?from=2026-01-01&to=2026-01-31'
 ```
 
-В журнале процесса Gateway, где выполняется Ledger, первый запрос к новому
+В журнале Ledger первый запрос к новому
 периоду даёт `cache=miss`, повторный в пределах TTL — `cache=hit`.
 При ошибке или повреждённом JSON кеша отчёт читается из PostgreSQL.
 

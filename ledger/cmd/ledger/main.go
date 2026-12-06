@@ -3,18 +3,17 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
-	"net/http"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/kodeandr/go_development/ledger"
-	"github.com/kodeandr/go_development/ledger/httpserver"
+	"github.com/kodeandr/go_development/ledger/internal/grpcapi"
 )
 
 func main() {
@@ -41,25 +40,37 @@ func run(ctx context.Context, logger *slog.Logger, budgetsFile string) error {
 		}
 		logger.Info("budgets loaded", "file", budgetsFile)
 	}
-	logger.Info("Ledger service started")
-	addr := os.Getenv("LEDGER_ADDR")
+	addr := os.Getenv("LEDGER_LISTEN_ADDR")
 	if addr == "" {
-		addr = ":8081"
+		addr = ":50051"
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		checkCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if err := service.Ping(checkCtx); err != nil {
-			logger.Error("health check failed", "error", err)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "dependencies unavailable"})
-			return
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen for Ledger gRPC: %w", err)
+	}
+	defer listener.Close()
+
+	server := grpcapi.New(service, logger)
+	servingDone := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		select {
+		case <-ctx.Done():
+			timer := time.AfterFunc(8*time.Second, server.Stop)
+			defer timer.Stop()
+			server.GracefulStop()
+		case <-servingDone:
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-	return httpserver.Run(ctx, addr, mux, logger)
+	}()
+	logger.Info("Ledger gRPC listening", "addr", listener.Addr())
+	err = server.Serve(listener)
+	close(servingDone)
+	<-shutdownDone
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 func loadFile(ctx context.Context, service ledger.Service, path string) error {

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/kodeandr/go_development/gateway/internal/api"
-	"github.com/kodeandr/go_development/ledger"
+	"github.com/kodeandr/go_development/gateway/internal/ledgerclient"
 	"github.com/kodeandr/go_development/ledger/httpserver"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func main() {
@@ -29,16 +31,22 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	service, closeFn, err := ledger.Open(ctx, logger)
+	target := os.Getenv("LEDGER_ADDR")
+	if target == "" {
+		target = "localhost:50051"
+	}
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
 	if err != nil {
 		return err
 	}
-	defer closeFn()
+	defer conn.Close()
+	client := ledgerclient.New(conn)
+	logger.Info("configured Ledger gRPC client", "target", target)
 	addr := os.Getenv("GATEWAY_ADDR")
 	if addr == "" {
 		addr = ":8080"
 	}
-	return httpserver.Run(ctx, addr, api.New(service, service.Ping, logger, timeout), logger)
+	return httpserver.Run(ctx, addr, api.New(client, client.Ping, logger, timeout), logger)
 }
 
 func requestTimeout(value string) (time.Duration, error) {
