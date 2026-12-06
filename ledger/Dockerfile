@@ -23,7 +23,7 @@ RUN --mount=type=tmpfs,target=/go/pkg/mod \
 
 FROM alpine:3.23 AS migrate
 COPY --from=goose-builder /out/goose /app/goose
-COPY migrations/ /migrations/
+COPY --chmod=0444 migrations/*.sql /migrations/
 USER 65532:65532
 ENTRYPOINT ["/app/goose", "-dir", "/migrations"]
 
