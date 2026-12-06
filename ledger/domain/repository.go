@@ -16,7 +16,8 @@ type ExpenseRepository interface {
 	ListExpenses(ctx context.Context) ([]Transaction, error)
 	// SumByCategory returns the total in cents across all dates.
 	SumByCategory(ctx context.Context, category string) (*big.Int, error)
-	SummarizeByCategory(ctx context.Context, from, to string) ([]CategoryTotal, error)
+	ListCategoriesInPeriod(ctx context.Context, from, to string) ([]string, error)
+	SumCategoryInPeriod(ctx context.Context, category, from, to string) (Money, error)
 }
 
 // CategoryTransactions serializes writes to a category. The repositories passed

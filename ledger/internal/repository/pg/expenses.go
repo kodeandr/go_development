@@ -58,22 +58,34 @@ func (q queries) SumByCategory(ctx context.Context, category string) (*big.Int, 
 	return total, nil
 }
 
-func (q queries) SummarizeByCategory(ctx context.Context, from, to string) ([]domain.CategoryTotal, error) {
+func (q queries) ListCategoriesInPeriod(ctx context.Context, from, to string) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, `
-		SELECT category, SUM(amount) FROM expenses
-		WHERE date >= $1 AND date <= $2 GROUP BY category ORDER BY category`, from, to)
+		SELECT DISTINCT category FROM expenses
+		WHERE date >= $1 AND date <= $2 ORDER BY category`, from, to)
 	if err != nil {
-		return nil, fmt.Errorf("calculate report: %w", err)
+		return nil, fmt.Errorf("list report categories: %w", err)
 	}
 	defer rows.Close()
 
-	totals := make([]domain.CategoryTotal, 0)
+	var categories []string
 	for rows.Next() {
-		var total domain.CategoryTotal
-		if err := rows.Scan(&total.Category, (*moneyValue)(&total.Amount)); err != nil {
-			return nil, fmt.Errorf("read report row: %w", err)
+		var category string
+		if err := rows.Scan(&category); err != nil {
+			return nil, fmt.Errorf("read report category: %w", err)
 		}
-		totals = append(totals, total)
+		categories = append(categories, category)
 	}
-	return totals, rows.Err()
+	return categories, rows.Err()
+}
+
+func (q queries) SumCategoryInPeriod(ctx context.Context, category, from, to string) (domain.Money, error) {
+	var total domain.Money
+	err := q.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(amount), 0) FROM expenses
+		WHERE category = $1 AND date >= $2 AND date <= $3`, category, from, to).
+		Scan((*moneyValue)(&total))
+	if err != nil {
+		return 0, fmt.Errorf("sum report category %q: %w", category, err)
+	}
+	return total, nil
 }
