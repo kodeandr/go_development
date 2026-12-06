@@ -50,7 +50,8 @@ make compose-down
 ```
 
 Имя проекта Compose — `cashcraft-hw12`. Том `postgres_data` сохраняется
-при остановке. PostgreSQL и Redis доступны с хоста только по loopback
+при остановке. Инструкция для виртуальной машины описана в
+[README_DEPLOY.md](gateway/README_DEPLOY.md). PostgreSQL и Redis доступны с хоста только по loopback
 для локальных миграций и тестов. gRPC доступен внутри сети Compose.
 
 | Переменная | Значение по умолчанию и назначение |

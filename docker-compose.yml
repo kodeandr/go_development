@@ -43,6 +43,7 @@ services:
         condition: service_healthy
 
   ledger:
+    stop_grace_period: 12s
     build:
       context: ./ledger
     environment:
@@ -66,6 +67,7 @@ services:
         condition: service_healthy
 
   gateway:
+    stop_grace_period: 12s
     build:
       context: .
       dockerfile: gateway/Dockerfile

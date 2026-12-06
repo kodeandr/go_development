@@ -3,6 +3,7 @@ FROM golang:1.26-alpine AS builder
 ENV GOWORK=off
 RUN --mount=type=bind,target=/src \
     --mount=type=tmpfs,target=/go/pkg/mod \
+    --mount=type=tmpfs,target=/tmp \
     --mount=type=tmpfs,target=/root/.cache/go-build \
     --mount=type=secret,id=build_ca \
     if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi; \
@@ -13,6 +14,7 @@ FROM golang:1.26-alpine AS goose-builder
 
 ENV GOWORK=off
 RUN --mount=type=tmpfs,target=/go/pkg/mod \
+    --mount=type=tmpfs,target=/tmp \
     --mount=type=tmpfs,target=/root/.cache/go-build \
     --mount=type=secret,id=build_ca \
     if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi; \
