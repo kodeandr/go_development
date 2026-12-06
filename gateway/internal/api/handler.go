@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/kodeandr/go_development/ledger/domain"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type Ledger interface {
@@ -32,7 +34,10 @@ type handler struct {
 func New(service Ledger, health func(context.Context) error, logger *slog.Logger, requestTimeout time.Duration) http.Handler {
 	h := &handler{ledger: service, log: logger}
 	healthHandler := func(w http.ResponseWriter, r *http.Request) {
-		if err := health(r.Context()); err != nil {
+		// Leave time for the handler to return 503 before the HTTP deadline.
+		ctx, cancel := context.WithTimeout(r.Context(), min(time.Second, requestTimeout/2))
+		defer cancel()
+		if err := health(ctx); err != nil {
 			logger.Error("health check failed", "error", err)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "dependencies unavailable"})
 			return
@@ -44,6 +49,7 @@ func New(service Ledger, health func(context.Context) error, logger *slog.Logger
 		"/api/transactions":      {http.MethodPost: h.addTransaction, http.MethodGet: h.listTransactions},
 		"/api/transactions/bulk": {http.MethodPost: h.importTransactions},
 		"/api/reports/summary":   {http.MethodGet: h.reportSummary},
+		"/ready":                 {http.MethodGet: healthHandler},
 		"/healthz":               {http.MethodGet: healthHandler},
 		"/ping": {http.MethodGet: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -155,11 +161,15 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, result any, shape string
 
 func (h *handler) writeError(ctx context.Context, w http.ResponseWriter, err error) {
 	var validationError *domain.ValidationError
+	rpc := status.Convert(err)
 	switch {
-	case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+	case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
+		rpc.Code() == codes.DeadlineExceeded, rpc.Code() == codes.Canceled:
 		writeRequestTimeout(w)
-	case errors.Is(err, domain.ErrBudgetExceeded):
+	case errors.Is(err, domain.ErrBudgetExceeded), rpc.Code() == codes.FailedPrecondition, rpc.Code() == codes.Aborted:
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "budget exceeded"})
+	case rpc.Code() == codes.InvalidArgument:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": rpc.Message()})
 	case errors.As(err, &validationError):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": validationError.Error()})
 	default:

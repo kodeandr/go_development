@@ -1,10 +1,19 @@
 # Соответствие требованиям
 
+| Критерий ДЗ №12 | Реализация и проверка |
+| --- | --- |
+| Protobuf и генерация в обоих модулях | `proto/ledger/v1/ledger.proto`, `make proto-tools`, `make proto` |
+| Отдельный Ledger, gRPC и доменные ошибки | `ledger/cmd/ledger`, `ledger/internal/grpcapi` |
+| Дедлайн и HTTP 400/409/504/500 | `gateway/internal/ledgerclient`, `gateway/internal/api`, `TestHTTPContract` |
+| Compose и миграции перед стартом | `make compose-up`, `docker compose ps -a` |
+| Готовность, завершение и перезапуск | `GET /ready`, `SIGTERM` и `make smoke` |
+| Бюджеты, расходы, отчёт и JSON-импорт | `make integration`, `make smoke` и cURL из README |
+
 | Критерий ДЗ №11 | Реализация и проверка |
 | --- | --- |
 | Двухэтапная сборка Gateway и Ledger | `gateway/Dockerfile` и `ledger/Dockerfile`, отдельные команды `docker build` |
 | Сеть и готовность хранилищ | `docker-compose.yml`, DNS-имена `db` и `redis`, healthcheck и условия запуска Gateway |
-| Явные миграции Goose | Раздел «Запуск в Docker Compose» в README, миграции выполняются с хоста до старта Gateway |
+| Явные миграции Goose | Раздел «Запуск в Docker Compose» в README, ручной запуск и запуск через контейнер `migrate` |
 | Статус Gateway и API | `docker compose ps`, `wget` внутри контейнера, cURL с хоста для бюджета, расходов, отчёта и импорта |
 | Сохранность данных | Том `postgres_data`. После `down` и повторного запуска бюджеты и расходы читаются через API. |
 

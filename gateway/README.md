@@ -1,39 +1,22 @@
 # Gateway
 
-HTTP-слой проекта: Gateway импортирует модуль Ledger из соседнего каталога
-через локальный `replace` в `go.mod`. DTO и преобразования находятся в
-`internal/api/dto.go`; SQL и бизнес-правила — в Ledger. Межпроцессного HTTP-
-или gRPC-вызова на данном этапе нет.
+Gateway принимает HTTP-запросы и вызывает Ledger по gRPC. HTTP DTO находятся
+в `internal/api/dto.go`, gRPC-адаптер — в `internal/ledgerclient`.
+Адрес Ledger задаётся через `LEDGER_ADDR`: `localhost:50051` при локальном
+запуске Go и `ledger:50051` в Docker Compose.
 
 ## Запуск
 
-Для контейнерного стенда используйте [инструкцию Docker Compose](../README.md#запуск-в-docker-compose).
-
-Для локального запуска Go начните из корня репозитория. Поднимите PostgreSQL
-и Redis, примените миграции и запустите отдельную команду Ledger.
-
-```bash
-make up
-export DATABASE_URL='postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable'
-export REDIS_ADDR=localhost:6379
-export REDIS_DB=0
-export REDIS_PASSWORD=''
-make tools
-.bin/goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
-make run-ledger
-```
-
-В другом терминале экспортируйте те же настройки, затем:
+См. [инструкцию Docker Compose](../README.md#запуск-в-docker-compose).
+Для запуска Go сначала запустите отдельный Ledger с мигрированной базой,
+затем выполните `make run-gateway` в другом терминале.
 
 ```bash
-set -a; . ./.env; set +a
-make run-gateway
+curl -fsS http://localhost:8080/ping
+curl -fsS http://localhost:8080/ready
 ```
 
-`GATEWAY_ADDR` по умолчанию `:8080`. Можно запускать отдельно:
-`cd gateway && go run .`. Gateway получает `ledger.Service` через `ledger.Open(ctx, logger)` при старте.
-Фабрика читает настройки из окружения процесса. Подробности — в
-[инструкции Ledger](../ledger/README.md).
+`/ready` проверяет Ledger и его хранилища, при их отказе отвечает `503`.
 
 ## cURL
 
@@ -107,13 +90,6 @@ Middleware пишет HTTP-метод, путь и длительность ка
 
 ## Перезапуск
 
-Остановите и снова запустите отдельную команду Ledger; повторите GET через
-Gateway. Затем перезапустите сам Gateway: он заново создаст свой экземпляр
-Ledger и прочитает прежние данные из PostgreSQL. Полностью этот сценарий
-автоматизирует `make smoke`; состояние процесса не является хранилищем.
-
-Откат выполняется отдельно, при остановленных приложениях:
-
-```bash
-.bin/goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
-```
+После запуска Ledger дождитесь восстановления `/ready` и повторите GET.
+`make smoke` проверяет восстановление связи и сохранность данных после
+перезапуска обоих процессов.

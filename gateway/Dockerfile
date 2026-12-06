@@ -1,17 +1,14 @@
 FROM golang:1.26-alpine AS builder
 
 ENV GOWORK=off
-WORKDIR /src
-COPY gateway/go.mod gateway/go.sum ./gateway/
-COPY ledger/go.mod ledger/go.sum ./ledger/
-WORKDIR /src/gateway
-RUN --mount=type=secret,id=build_ca \
+RUN --mount=type=bind,target=/src \
+    --mount=type=tmpfs,target=/go/pkg/mod \
+    --mount=type=tmpfs,target=/tmp \
+    --mount=type=tmpfs,target=/root/.cache/go-build \
+    --mount=type=secret,id=build_ca \
     if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi; \
-    go mod download
-
-COPY gateway/ /src/gateway/
-COPY ledger/ /src/ledger/
-RUN --network=none CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway .
+    cd /src/gateway && go mod download && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway .
 
 FROM alpine:3.23 AS runner
 

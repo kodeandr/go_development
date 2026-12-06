@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/kodeandr/go_development/ledger/domain"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type stubLedger struct {
@@ -67,6 +69,10 @@ func TestHTTPContract(t *testing.T) {
 		{"validation", "POST", "/api/budgets", `{"category":"food","limit":0}`, nil, 400, "limit"},
 		{"negative amount", "POST", "/api/transactions", `{"amount":-10,"category":"food","date":"2026-01-01"}`, nil, 400, "amount"},
 		{"storage error", "GET", "/api/budgets", "", errors.New("private database details"), 500, `"error":"internal server error"`},
+		{"RPC validation", "GET", "/api/budgets", "", status.Error(codes.InvalidArgument, "invalid date"), 400, `"error":"invalid date"`},
+		{"RPC budget limit", "GET", "/api/budgets", "", status.Error(codes.FailedPrecondition, "budget exceeded"), 409, `"error":"budget exceeded"`},
+		{"RPC deadline", "GET", "/api/budgets", "", status.Error(codes.DeadlineExceeded, "deadline exceeded"), 504, `"error":"request canceled or timed out"`},
+		{"RPC internal", "GET", "/api/budgets", "", status.Error(codes.Internal, "private database details"), 500, `"error":"internal server error"`},
 		{"empty budgets", "GET", "/api/budgets", "", nil, 200, "[]"},
 		{"empty transactions", "GET", "/api/transactions", "", nil, 200, "[]"},
 		{"bad period", "GET", "/api/reports/summary?from=2026-02-01&to=2026-01-01", "", nil, 400, "from must not be after to"},
