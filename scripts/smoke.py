@@ -1,177 +1,137 @@
 #!/usr/bin/env python3
-"""Проверка двух сервисов через HTTP, включая перезапуск Ledger."""
-
+import csv
+import io
 import json
 import os
-from pathlib import Path
-import socket
-import subprocess
-import sys
-import tempfile
-import time
-import urllib.error
-import urllib.request
-from datetime import date
+import secrets
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
-ROOT = Path(__file__).resolve().parents[1]
-HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+BASE = os.getenv("API_URL", "http://127.0.0.1:8080").rstrip("/")
+DECEMBER = "?from=2026-12-01&to=2026-12-31"
+CSV_FILE = Path(__file__).resolve().parent.parent / "examples" / "december.csv"
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def request(base, method, path, expected=200, body=None):
-    data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(
-        base + path, data=data, method=method,
-        headers={"Content-Type": "application/json"},
-    )
+def call(path, method="GET", data=None, token=None, key=None):
+    headers = {}
+    body = None
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if key:
+        headers["Idempotency-Key"] = key
+    if isinstance(data, bytes):
+        body = data
+        headers["Content-Type"] = "text/csv"
+    elif data is not None:
+        body = json.dumps(data).encode()
+        headers["Content-Type"] = "application/json"
+    request = Request(BASE + path, data=body, headers=headers, method=method)
     try:
-        response = HTTP.open(req, timeout=3)
-    except urllib.error.HTTPError as error:
+        response = urlopen(request, timeout=12)
+    except HTTPError as error:
         response = error
     with response:
-        text = response.read().decode()
-        statuses = (expected,) if isinstance(expected, int) else expected
-        if response.code not in statuses:
-            raise AssertionError(f"{method} {path}: got {response.code} {text}, expected {expected}")
-        return text if path == "/ping" else json.loads(text, parse_float=Decimal)
+        payload = response.read().decode()
+        if response.headers.get_content_type() == "application/json":
+            payload = json.loads(payload)
+        return response.status, payload
 
 
-def wait_ready(base, process):
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"service exited with code {process.returncode}")
-        try:
-            if request(base, "GET", "/ready") == {"status": "ok"}:
-                return
-        except (OSError, AssertionError):
-            pass
-        time.sleep(0.1)
-    raise RuntimeError("service did not become ready")
+def expect(result, status):
+    actual, body = result
+    assert actual == status, (status, actual, body)
+    if status >= 400:
+        assert body["request_id"] and body["error"]["code"], body
+    return body
 
 
-def stop(process):
-    if process is None or process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=12)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-        raise RuntimeError("service failed to shut down gracefully")
+def new_user():
+    credentials = {"email": f"demo-{secrets.token_hex(8)}@example.test", "password": secrets.token_urlsafe(25)}
+    expect(call("/api/auth/register", "POST", credentials), 201)
+    return expect(call("/api/auth/login", "POST", credentials), 200)["access_token"]
 
 
-def verify_api(base, category, today):
-    assert request(base, "GET", "/ping") == "pong"
-    assert request(base, "GET", "/ready") == {"status": "ok"}
-    for limit in (500, 1000):
-        request(base, "POST", "/api/budgets", 201, {"category": category, "limit": limit})
-    budgets = request(base, "GET", "/api/budgets")
-    saved = [b for b in budgets if b["category"] == category]
-    assert len(saved) == 1 and saved[0]["limit"] == 1000, saved
+def run():
+    assert expect(call("/ping"), 200) == "pong"
+    expect(call("/api/budgets"), 401)
+    expect(call("/api/auth/login", "POST", {"email":"wrong@example.test","password":"long-incorrect-password"}), 401)
+    token, other = new_user(), new_user()
 
-    entry = {"category": category, "description": "smoke test", "date": today}
-    tx = request(base, "POST", "/api/transactions", 201, dict(entry, amount=600))
-    assert tx["id"] > 0, tx
-    error = request(base, "POST", "/api/transactions", 409, dict(entry, amount=500))
-    assert error == {"error": "budget exceeded"}, error
-    request(base, "POST", "/api/transactions", 400, dict(entry, amount=0))
-    summary = request(base, "POST", "/api/transactions/bulk?workers=4", 200, [
-        dict(entry, amount=100), dict(entry, amount=1, date="2026-02-30"),
-    ])
-    assert summary["accepted"] == 1 and summary["rejected"] == 1, summary
-    assert len(summary["errors"]) == 1 and summary["errors"][0]["index"] == 1, summary
+    def budget(limit, owner=token):
+        return call("/api/budgets", "POST", {"month":"2026-12","category":"Транспорт","limit":limit}, owner)
 
-    rows = request(base, "GET", "/api/transactions")
-    saved_rows = [row for row in rows if row["category"] == category]
-    assert len(saved_rows) == 2 and saved_rows[1]["id"] == tx["id"], saved_rows
-    assert sum(row["amount"] for row in saved_rows) == 700, saved_rows
+    def expense(amount, key, day="2026-12-02", owner=token):
+        return call("/api/transactions", "POST",
+                    {"date":day,"category":" ТРАНСПОРТ ","amount":amount,"description":"Абонемент или поездка"}, owner, key)
 
-    report_path = f"/api/reports/summary?from={today}&to={today}"
-    report = request(base, "GET", report_path)
-    assert report == request(base, "GET", report_path), report
-    totals = {item["category"]: item["amount"] for item in report["by_category"]}
-    assert totals[category] == 700, totals
-    print(f"PASS: budget, HTTP 400/409, mixed bulk, report: 700.00 ({category})")
-    return budgets, rows, report_path, report
+    def report(owner=token):
+        return expect(call("/api/reports/summary" + DECEMBER, token=owner), 200)
 
+    expect(budget("3000.00"), 201)
+    expect(expense("2240.00", "base", "2026-12-01"), 201)
+    initial = report()
+    assert initial["categories"][0]["remaining"] == "760.00", initial
+    assert report() == initial
+    print("Бюджет 3000.00 ₽, расходы 2240.00 ₽, остаток 760.00 ₽.", flush=True)
 
-def main():
-    category = f"smoke-{time.time_ns()}"
-    today = date.today().isoformat()
-    api_url = os.environ.get("API_URL")
-    if api_url:
-        verify_api(api_url.rstrip("/"), category, today)
-        return
+    keys = ["purchase-a", "purchase-b"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        candidates = list(pool.map(lambda key: expense("500.00", key), keys))
+    assert sorted(code for code, _ in candidates) == [201, 409], candidates
+    index = 0 if candidates[0][0] == 201 else 1
+    saved = expect(candidates[index], 201)
+    rejected = expect(candidates[1 - index], 409)["error"]
+    assert rejected["code"] == "BUDGET_EXCEEDED" and rejected["remaining"] == "260.00", rejected
+    assert report()["categories"][0]["used_percent"] == 91.33, report()
+    print("Два запроса по 500.00 ₽ → HTTP 201 и 409. Итог 2740.00 ₽, использовано 91,33%.", flush=True)
 
-    ledger = gateway = None
-    ledger_port, gateway_port = free_port(), free_port()
-    while gateway_port == ledger_port:
-        gateway_port = free_port()
-    gateway_base = f"http://127.0.0.1:{gateway_port}"
-    env = os.environ.copy()
-    env.update({
-        "LEDGER_LISTEN_ADDR": f"127.0.0.1:{ledger_port}",
-        "LEDGER_ADDR": f"127.0.0.1:{ledger_port}",
-        "GATEWAY_ADDR": f"127.0.0.1:{gateway_port}",
-        "REDIS_DB": env.get("SMOKE_REDIS_DB", "15"),
-    })
-    with tempfile.TemporaryDirectory(prefix="cashcraft-smoke-") as tmp:
-        ledger_log = Path(tmp) / "ledger.log"
-        gateway_log = Path(tmp) / "gateway.log"
-        with ledger_log.open("w") as ledger_output, gateway_log.open("w") as gateway_output:
-            def start(name, output):
-                return subprocess.Popen(
-                    [str(ROOT / ".bin" / name)], cwd=ROOT, env=env,
-                    stdout=output, stderr=subprocess.STDOUT,
-                )
+    assert expect(expense("500.00", keys[index]), 200)["id"] == saved["id"]
+    expect(expense("400.00", keys[index]), 409)
+    assert len(expect(call("/api/transactions" + DECEMBER, token=token), 200)) == 2
+    print("Повтор с тем же ключом вернул исходный ID. В списке осталось две покупки.", flush=True)
 
-            try:
-                ledger = start("ledger", ledger_output)
-                gateway = start("gateway", gateway_output)
-                wait_ready(gateway_base, gateway)
-                budgets, rows, report_path, report = verify_api(gateway_base, category, today)
-                logs = ledger_log.read_text()
-                assert "cache=miss" in logs and "cache=hit" in logs, logs
-                print("PASS: Ledger report cache miss -> hit")
+    assert expect(budget("2700"), 409)["error"]["code"] == "BUDGET_BELOW_SPENT"
+    expect(budget("3500"), 200)
+    assert report()["categories"][0]["used_percent"] == 78.29
+    expect(budget("3000"), 200)
+    assert len(expect(call("/api/budgets?month=2026-12", token=token), 200)) == 1
 
-                stop(ledger)
-                assert ledger.returncode == 0, ledger.returncode
-                assert request(gateway_base, "GET", "/ping") == "pong"
-                request(gateway_base, "GET", "/ready", 503)
-                request(gateway_base, "GET", "/api/budgets", (500, 504))
-                ledger = start("ledger", ledger_output)
-                wait_ready(gateway_base, gateway)
-                assert request(gateway_base, "GET", "/api/budgets") == budgets
-                assert request(gateway_base, "GET", "/api/transactions") == rows
-                assert request(gateway_base, "GET", report_path) == report
-                print("PASS: Gateway readiness, gRPC reconnection, data retained after Ledger restart")
+    expect(budget("100", other), 201)
+    expect(expense("1", "base", owner=other), 201)
+    assert report(other)["total"] == "1.00"
+    assert len(expect(call("/api/transactions", token=other), 200)) == 1
+    other_csv = expect(call("/api/transactions/export.csv" + DECEMBER, token=other), 200)
+    assert [row["amount"] for row in csv.DictReader(io.StringIO(other_csv))] == ["1.00"]
+    assert report()["total"] == "2740.00"
 
-                stop(gateway)
-                assert gateway.returncode == 0, gateway.returncode
-                gateway = start("gateway", gateway_output)
-                wait_ready(gateway_base, gateway)
-                assert request(gateway_base, "GET", "/api/budgets") == budgets
-                assert request(gateway_base, "GET", "/api/transactions") == rows
-                print("PASS: data retained after Gateway restart")
-            except Exception:
-                print("Ledger log:\n" + ledger_log.read_text(), file=sys.stderr)
-                print("Gateway log:\n" + gateway_log.read_text(), file=sys.stderr)
-                raise
-            finally:
-                try:
-                    stop(gateway)
-                finally:
-                    stop(ledger)
+    file = CSV_FILE.read_bytes()
+    import_path = "/api/transactions/import.csv"
+    malformed = file + b'2026-12-17,"broken'
+    expect(call(import_path, "POST", malformed, token, "broken-file"), 400)
+    assert report()["total"] == "2740.00"
+    imported = expect(call(import_path, "POST", file, token, "december-demo"), 200)
+    assert (imported["read"], imported["added"], imported["replayed"], imported["rejected"]) == (3,1,0,2), imported
+    assert [(row["row"],row["error"]["code"]) for row in imported["errors"]] == [
+        (2,"INVALID_ARGUMENT"),(3,"BUDGET_EXCEEDED")], imported
+    again = expect(call(import_path, "POST", file, token, "december-demo"), 200)
+    assert (again["added"], again["replayed"], again["rejected"]) == (0,1,2), again
+    assert expect(call(import_path, "POST", file + b"\n", token, "december-demo"), 409)["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    print("CSV → 1 добавлена, 2 отклонены. Повтор → 0 добавлено, 1 ранее проведена.", flush=True)
+
+    final = report()
+    assert final["categories"][0]["used_percent"] == 100 and final["total"] == "3000.00", final
+    exported = expect(call("/api/transactions/export.csv" + DECEMBER, token=token), 200)
+    rows = list(csv.DictReader(io.StringIO(exported)))
+    assert len(rows) == 3 and sum(Decimal(row["amount"]) for row in rows) == Decimal(final["total"]), rows
+    assert any(row["description"] == "Билет, метро" for row in rows)
+    expect(call("/api/reports/summary?from=2026-12-31&to=2026-12-01", token=token), 400)
+    print("Итог 3000.00 ₽, три покупки, 100% бюджета. CSV выгрузка совпала с отчётом.", flush=True)
+    print("Проверены: авторизация, изоляция пользователей, пересчёт кеша, конфликт, повтор и экспорт.", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    run()

@@ -4,129 +4,143 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sync"
+	"math/big"
+	"sort"
 	"time"
 
 	"github.com/kodeandr/go_development/ledger/domain"
 )
 
-func (s *Service) GetReportSummary(ctx context.Context, from, to string) (domain.ReportSummary, error) {
-	if err := domain.ValidatePeriod(from, to); err != nil {
+func (s *Service) Report(ctx context.Context, owner string, period domain.Period) (domain.ReportSummary, error) {
+	from, to := period.From.Format(time.DateOnly), period.To.Format(time.DateOnly)
+	version, err := s.store.Version(ctx, owner)
+	if err != nil {
 		return domain.ReportSummary{}, err
 	}
-	cacheCtx, cancel := context.WithTimeout(ctx, time.Second)
-	key, keyErr := s.cache.ReportKey(cacheCtx, from, to)
-	if keyErr == nil {
-		var summary domain.ReportSummary
-		hit, err := s.cache.Get(cacheCtx, key, &summary)
-		if err == nil && hit {
-			cancel()
-			if err := ctx.Err(); err != nil {
-				return domain.ReportSummary{}, err
-			}
-			s.log.Info("report summary", "cache", "hit", "from", from, "to", to)
-			return summary, nil
-		}
-		if err != nil {
-			s.log.Warn("report cache read failed; using PostgreSQL", "error", err)
-		}
-	} else {
-		s.log.Warn("report cache unavailable; using PostgreSQL", "error", keyErr)
-	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	cached, hit, cacheErr := s.cache.Get(cacheCtx, reportKey(owner, from, to, version))
 	cancel()
 	if err := ctx.Err(); err != nil {
 		return domain.ReportSummary{}, err
 	}
-	s.log.Info("report summary", "cache", "miss", "from", from, "to", to)
-	totals, err := s.calculateCategoryTotals(ctx, from, to)
+	if cacheErr != nil {
+		s.log.Warn("redis report read", "error", cacheErr)
+	}
+	if hit && cacheErr == nil {
+		s.log.Info("report cache", "cache", "hit", "from", from, "to", to, "version", version)
+		return cached, nil
+	}
+
+	s.log.Info("report cache", "cache", "miss", "from", from, "to", to, "version", version)
+	version, budgets, spending, err := s.store.ReportSnapshot(ctx, owner, period)
 	if err != nil {
 		return domain.ReportSummary{}, err
 	}
-	summary := domain.ReportSummary{From: from, To: to, ByCategory: totals}
-	for _, item := range totals {
-		if (item.Amount > 0 && summary.Total > domain.Money(math.MaxInt64)-item.Amount) ||
-			(item.Amount < 0 && summary.Total < domain.Money(math.MinInt64)-item.Amount) {
-			return domain.ReportSummary{}, fmt.Errorf("report total is out of range")
-		}
-		summary.Total += item.Amount
-	}
-	if err := ctx.Err(); err != nil {
-		return domain.ReportSummary{}, err
-	}
-	if keyErr == nil {
-		writeCtx, writeCancel := context.WithTimeout(ctx, time.Second)
-		defer writeCancel()
-		if err := s.cache.Set(writeCtx, key, summary); err != nil {
-			s.log.Warn("report cache write failed", "error", err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return domain.ReportSummary{}, err
-	}
-	return summary, nil
-}
-
-func (s *Service) calculateCategoryTotals(ctx context.Context, from, to string) (_ []domain.CategoryTotal, err error) {
-	calcCtx, cancel := context.WithCancelCause(ctx)
-	heartbeatDone := make(chan struct{})
-	go s.reportHeartbeat(calcCtx, heartbeatDone)
-	defer func() {
-		cancel(nil)
-		<-heartbeatDone
-		s.log.Info("report calculation stopped", "error", err)
-	}()
-
-	categories, err := s.expenses.ListCategoriesInPeriod(calcCtx, from, to)
-	if calcCtx.Err() != nil {
-		return nil, calcCtx.Err()
-	}
+	report, err := buildReport(period, budgets, spending)
 	if err != nil {
-		return nil, err
+		return domain.ReportSummary{}, err
 	}
-
-	totals := make([]domain.CategoryTotal, len(categories))
-	var workers sync.WaitGroup
-	for i, category := range categories {
-		if calcCtx.Err() != nil {
-			break
-		}
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			if calcCtx.Err() != nil {
-				return
-			}
-			amount, err := s.expenses.SumCategoryInPeriod(calcCtx, category, from, to)
-			if err != nil {
-				cancel(err)
-				return
-			}
-			totals[i] = domain.CategoryTotal{Category: category, Amount: amount}
-		}()
+	cacheCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+	cacheErr = s.cache.Set(cacheCtx, reportKey(owner, from, to, version), report)
+	cancel()
+	if err := ctx.Err(); err != nil {
+		return domain.ReportSummary{}, err
 	}
-	workers.Wait()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if cacheErr != nil {
+		s.log.Warn("redis report write", "error", cacheErr)
 	}
-	if err := context.Cause(calcCtx); err != nil {
-		return nil, err
-	}
-	return totals, nil
+	return report, nil
 }
 
-func (s *Service) reportHeartbeat(ctx context.Context, done chan<- struct{}) {
-	defer close(done)
-	ticker := time.NewTicker(400 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if ctx.Err() != nil {
-				return
-			}
-			s.log.Info("calculating report")
+func reportKey(owner, from, to string, version int64) string {
+	return fmt.Sprintf("cashcraft:report:v1:%s:%s:%s:%d", owner, from, to, version)
+}
+
+type monthCategory struct{ month, category string }
+type totals struct {
+	label                    string
+	limit, spent             domain.Money
+	hasBudget, missingBudget bool
+}
+
+func buildReport(period domain.Period, budgets []domain.Budget, spending []domain.MonthlySpending) (domain.ReportSummary, error) {
+	result := domain.ReportSummary{
+		From: period.From.Format(time.DateOnly), To: period.To.Format(time.DateOnly),
+		Months: []string{}, Categories: []domain.CategoryTotal{},
+	}
+	month := time.Date(period.From.Year(), period.From.Month(), 1, 0, 0, 0, 0, time.UTC)
+	for !month.After(period.To) {
+		result.Months = append(result.Months, month.Format("2006-01"))
+		month = month.AddDate(0, 1, 0)
+	}
+	categories := map[string]*totals{}
+	limits := map[monthCategory]bool{}
+	for _, budget := range budgets {
+		row := categories[budget.CategoryKey]
+		if row == nil {
+			row = &totals{}
+			categories[budget.CategoryKey] = row
+		}
+		row.label = budget.Category
+		row.hasBudget = true
+		if err := addMoney(&row.limit, budget.Limit); err != nil {
+			return domain.ReportSummary{}, err
+		}
+		limits[monthCategory{budget.Month, budget.CategoryKey}] = true
+	}
+
+	var total domain.Money
+	for _, spent := range spending {
+		row := categories[spent.CategoryKey]
+		if row == nil {
+			row = &totals{label: spent.Category}
+			categories[spent.CategoryKey] = row
+		}
+		if !limits[monthCategory{spent.Month, spent.CategoryKey}] {
+			row.missingBudget = true
+		}
+		if err := addMoney(&row.spent, spent.Amount); err != nil {
+			return domain.ReportSummary{}, err
+		}
+		if err := addMoney(&total, spent.Amount); err != nil {
+			return domain.ReportSummary{}, err
 		}
 	}
+	result.Total = total.String()
+	keys := make([]string, 0, len(categories))
+	for key := range categories {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		row := categories[key]
+		out := domain.CategoryTotal{Category: row.label, Spent: row.spent.String()}
+		if row.hasBudget {
+			limit := row.limit.String()
+			out.Limit = &limit
+		}
+		if row.hasBudget && !row.missingBudget {
+			remaining := (row.limit - row.spent).String()
+			used := percentage(row.spent, row.limit)
+			out.Remaining, out.UsedPercent = &remaining, &used
+		}
+		result.Categories = append(result.Categories, out)
+	}
+	return result, nil
+}
+
+func addMoney(total *domain.Money, amount domain.Money) error {
+	if amount > math.MaxInt64-*total {
+		return fmt.Errorf("report total exceeds the supported range")
+	}
+	*total += amount
+	return nil
+}
+
+func percentage(spent, limit domain.Money) float64 {
+	numerator := new(big.Int).Mul(big.NewInt(int64(spent)), big.NewInt(10_000))
+	numerator.Add(numerator, big.NewInt(int64(limit)/2))
+	numerator.Quo(numerator, big.NewInt(int64(limit)))
+	result, _ := new(big.Rat).SetFrac(numerator, big.NewInt(100)).Float64()
+	return result
 }

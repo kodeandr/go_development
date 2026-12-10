@@ -1,42 +1,25 @@
-# Учебный стенд на виртуальной машине
+# Cashcraft на виртуальной машине
 
-Пример рассчитан на Ubuntu 24.04, 2 vCPU, 2 ГБ RAM и доступ по SSH.
-Gateway доступен с компьютера проверяющего через SSH-туннель.
+На ВМ с Docker и Compose v2 склонируйте итоговую версию репозитория.
+Подготовьте `.env` и запустите сервисы по [инструкции локального запуска](../README.md#локальный-запуск).
+`GATEWAY_BIND=127.0.0.1` оставляет HTTP-порт закрытым для прямого доступа из сети.
+Успешный запуск виден в `docker compose ps -a`. Контейнер `migrate`
+завершается с кодом 0, а Gateway получает статус `healthy`.
 
-```bash
-ssh ubuntu@VM_IP
-sudo apt update
-sudo apt install -y docker.io docker-compose-v2 git
-sudo systemctl enable --now docker
-sudo docker compose version
-git clone --branch homework-12 https://github.com/kodeandr/go_development.git cashcraft
-cd cashcraft
-cp .env.example .env
-nano .env
-```
-
-Задайте пароль `POSTGRES_PASSWORD` в `.env`. Затем запустите Compose.
+Для проверки с другого компьютера откройте SSH-туннель к ВМ. В примере
+Gateway запущен на порту 8080, а SSH перенаправляет его на локальный порт 18080.
 
 ```bash
-sudo env GATEWAY_HOST_PORT=18080 docker compose up -d --build --wait
-sudo docker compose ps -a
-sudo docker compose logs migrate ledger gateway
+ssh -N -L 18080:127.0.0.1:8080 ubuntu@VM_IP
 ```
 
-Goose применится внутри Compose. У `migrate` ожидается `Exited (0)`,
-у Gateway — `healthy`. В правилах сети ВМ разрешите входящий SSH с адреса
-проверяющего. Из локального терминала откройте туннель.
-
-```bash
-ssh -N -L 18080:127.0.0.1:18080 ubuntu@VM_IP
-```
-
-В соседнем терминале проверьте API через туннель.
+Во втором локальном терминале выполните проверку.
 
 ```bash
 curl -fsS http://127.0.0.1:18080/ping
-curl -fsS http://127.0.0.1:18080/ready
-curl -fsS http://127.0.0.1:18080/api/transactions
+API_URL=http://127.0.0.1:18080 make smoke
 ```
 
-Выполните `sudo docker compose down` на ВМ для остановки с сохранением данных.
+Для Apps Script используйте публичный HTTPS-адрес Gateway. На ВМ можно
+запустить [Tuna](../README.md#tuna) или включить профиль [Caddy](../README.md#caddy-на-сервере).
+`docker compose down` останавливает контейнеры и сохраняет том PostgreSQL.

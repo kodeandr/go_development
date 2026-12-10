@@ -5,162 +5,164 @@ import (
 	"errors"
 	"log/slog"
 
-	"github.com/kodeandr/go_development/ledger"
+	"github.com/kodeandr/go_development/api/rpc"
 	"github.com/kodeandr/go_development/ledger/domain"
-	pb "github.com/kodeandr/go_development/ledger/ledger/v1"
+	"github.com/kodeandr/go_development/ledger/internal/service"
+	"github.com/kodeandr/go_development/shared/problem"
+	"github.com/kodeandr/go_development/shared/session"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-type server struct {
-	pb.UnimplementedLedgerServiceServer
-	healthpb.UnimplementedHealthServer
-	service ledger.Service
-	logger  *slog.Logger
+type Server struct {
+	rpc.UnimplementedLedgerServer
+	app *service.Service
 }
 
-func New(service ledger.Service, logger *slog.Logger) *grpc.Server {
-	rpc := grpc.NewServer()
-	handler := &server{service: service, logger: logger}
-	pb.RegisterLedgerServiceServer(rpc, handler)
-	healthpb.RegisterHealthServer(rpc, handler)
-	return rpc
-}
+func New(app *service.Service) *Server { return &Server{app: app} }
 
-func (s *server) AddTransaction(ctx context.Context, input *pb.CreateTransactionRequest) (*pb.Transaction, error) {
-	tx := transaction(input)
-	if err := s.service.AddTransaction(ctx, &tx); err != nil {
-		return nil, rpcError(ctx, s.logger, err)
-	}
-	return transactionMessage(tx), nil
-}
-
-func (s *server) ListTransactions(ctx context.Context, _ *emptypb.Empty) (*pb.ListTransactionsResponse, error) {
-	transactions, err := s.service.ListTransactions(ctx)
-	if err != nil {
-		return nil, rpcError(ctx, s.logger, err)
-	}
-	out := &pb.ListTransactionsResponse{Transactions: make([]*pb.Transaction, 0, len(transactions))}
-	for _, tx := range transactions {
-		out.Transactions = append(out.Transactions, transactionMessage(tx))
-	}
-	return out, nil
-}
-
-func (s *server) SetBudget(ctx context.Context, input *pb.CreateBudgetRequest) (*pb.Budget, error) {
-	budget, err := s.service.SetBudget(ctx, domain.Budget{
-		Category: input.GetCategory(), Limit: domain.Money(input.GetLimitCents()),
-	})
-	if err != nil {
-		return nil, rpcError(ctx, s.logger, err)
-	}
-	return budgetMessage(budget), nil
-}
-
-func (s *server) ListBudgets(ctx context.Context, _ *emptypb.Empty) (*pb.ListBudgetsResponse, error) {
-	budgets, err := s.service.ListBudgets(ctx)
-	if err != nil {
-		return nil, rpcError(ctx, s.logger, err)
-	}
-	out := &pb.ListBudgetsResponse{Budgets: make([]*pb.Budget, 0, len(budgets))}
-	for _, budget := range budgets {
-		out.Budgets = append(out.Budgets, budgetMessage(budget))
-	}
-	return out, nil
-}
-
-func (s *server) GetReportSummary(ctx context.Context, input *pb.ReportSummaryRequest) (*pb.ReportSummaryResponse, error) {
-	report, err := s.service.GetReportSummary(ctx, input.GetFrom(), input.GetTo())
-	if err != nil {
-		return nil, rpcError(ctx, s.logger, err)
-	}
-	out := &pb.ReportSummaryResponse{
-		From: report.From, To: report.To, TotalCents: int64(report.Total),
-		ByCategory: make([]*pb.CategoryTotal, 0, len(report.ByCategory)),
-	}
-	for _, row := range report.ByCategory {
-		out.ByCategory = append(out.ByCategory, &pb.CategoryTotal{Category: row.Category, AmountCents: int64(row.Amount)})
-	}
-	return out, nil
-}
-
-func (s *server) ImportTransactions(ctx context.Context, input *pb.ImportTransactionsRequest) (*pb.ImportTransactionsResponse, error) {
-	items := make([]domain.Transaction, 0, len(input.GetTransactions()))
-	for _, tx := range input.GetTransactions() {
-		items = append(items, transaction(tx))
-	}
-	summary, err := s.service.ImportTransactions(ctx, items, int(input.GetWorkers()))
-	if err != nil {
-		if ctx.Err() != nil {
-			s.logger.InfoContext(ctx, "bulk import canceled", "accepted", summary.Accepted, "rejected", summary.Rejected)
+func Authenticate(verifier *session.Verifier, log *slog.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		owner, err := verifier.Subject(session.Authorization(ctx))
+		if err != nil {
+			return nil, problem.RPC(err)
 		}
-		return nil, rpcError(ctx, s.logger, err)
-	}
-	out := &pb.ImportTransactionsResponse{
-		Accepted: summary.Accepted, Rejected: summary.Rejected,
-		Errors: make([]*pb.ImportRowError, 0, len(summary.Errors)),
-	}
-	for _, row := range summary.Errors {
-		failure := status.Convert(rpcError(ctx, s.logger.With("row_index", row.Index), row.Err))
-		kind := pb.ImportRowError_KIND_INTERNAL
-		switch failure.Code() {
-		case codes.InvalidArgument:
-			kind = pb.ImportRowError_KIND_INVALID_TRANSACTION
-		case codes.FailedPrecondition:
-			kind = pb.ImportRowError_KIND_BUDGET_EXCEEDED
+		result, err := next(session.WithOwner(ctx, owner), req)
+		rpcErr := problem.RPC(translate(err))
+		if err != nil {
+			level := slog.LevelInfo
+			if status.Code(rpcErr) == codes.Internal {
+				level = slog.LevelError
+			}
+			id := metadata.ValueFromIncomingContext(ctx, "x-request-id")
+			log.Log(ctx, level, "ledger request failed", "method", info.FullMethod, "request_id", id, "code", status.Code(rpcErr), "error", err)
 		}
-		out.Errors = append(out.Errors, &pb.ImportRowError{
-			Index: int32(row.Index), Error: failure.Message(), Kind: kind,
-		})
-	}
-	return out, nil
-}
-
-func (s *server) Check(ctx context.Context, input *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-	if service := input.GetService(); service != "" && service != pb.LedgerService_ServiceDesc.ServiceName {
-		return nil, status.Error(codes.NotFound, "unknown service")
-	}
-	if err := s.service.Ping(ctx); err != nil {
-		s.logger.WarnContext(ctx, "readiness check failed", "error", err)
-		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_NOT_SERVING}, nil
-	}
-	return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
-}
-
-func transaction(input *pb.CreateTransactionRequest) domain.Transaction {
-	return domain.Transaction{
-		Amount: domain.Money(input.GetAmountCents()), Category: input.GetCategory(),
-		Description: input.GetDescription(), Date: input.GetDate(),
+		return result, rpcErr
 	}
 }
 
-func transactionMessage(tx domain.Transaction) *pb.Transaction {
-	return &pb.Transaction{
-		Id: tx.ID, AmountCents: int64(tx.Amount), Category: tx.Category,
-		Description: tx.Description, Date: tx.Date,
-	}
-}
-
-func budgetMessage(b domain.Budget) *pb.Budget {
-	return &pb.Budget{Category: b.Category, LimitCents: int64(b.Limit)}
-}
-
-func rpcError(ctx context.Context, logger *slog.Logger, err error) error {
+func translate(err error) error {
 	var validation *domain.ValidationError
+	var exceeded *domain.BudgetExceeded
+	var lowLimit *domain.LimitBelowSpending
 	switch {
-	case ctx.Err() != nil:
-		return status.FromContextError(ctx.Err()).Err()
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return status.FromContextError(err).Err()
 	case errors.As(err, &validation):
-		return status.Error(codes.InvalidArgument, validation.Error())
-	case errors.Is(err, domain.ErrBudgetExceeded):
-		return status.Error(codes.FailedPrecondition, domain.ErrBudgetExceeded.Error())
+		return problem.Invalid(validation.Field, validation.Message)
+	case errors.As(err, &exceeded):
+		return &problem.Error{Status: codes.FailedPrecondition, Code: "BUDGET_EXCEEDED", Message: err.Error(),
+			Requested: exceeded.Requested.String(), Remaining: exceeded.Remaining.String()}
+	case errors.As(err, &lowLimit):
+		return &problem.Error{Status: codes.FailedPrecondition, Code: "BUDGET_BELOW_SPENT", Message: err.Error(), Field: "limit"}
+	case errors.Is(err, domain.ErrKeyConflict):
+		return &problem.Error{Status: codes.AlreadyExists, Code: "IDEMPOTENCY_CONFLICT", Message: err.Error()}
 	default:
-		logger.ErrorContext(ctx, "Ledger operation failed", "error", err)
-		return status.Error(codes.Internal, "internal server error")
+		return err
 	}
+}
+
+func (s *Server) PutBudget(ctx context.Context, input *rpc.Budget) (*rpc.BudgetResult, error) {
+	budget, err := domain.NewBudget(input.GetCategory(), input.GetMonth(), input.GetLimit())
+	if err != nil {
+		return nil, err
+	}
+	created, err := s.app.SetBudget(ctx, session.Owner(ctx), budget)
+	if err != nil {
+		return nil, err
+	}
+	return &rpc.BudgetResult{Budget: budgetMessage(budget), Created: created}, nil
+}
+
+func (s *Server) ListBudgets(ctx context.Context, input *rpc.BudgetFilter) (*rpc.Budgets, error) {
+	budgets, err := s.app.Budgets(ctx, session.Owner(ctx), input.GetMonth())
+	if err != nil {
+		return nil, err
+	}
+	out := &rpc.Budgets{}
+	for _, budget := range budgets {
+		out.Items = append(out.Items, budgetMessage(budget))
+	}
+	return out, nil
+}
+
+func budgetMessage(b domain.Budget) *rpc.Budget {
+	return &rpc.Budget{Category: b.Category, Month: b.Month, Limit: b.Limit.String()}
+}
+
+func (s *Server) AddExpense(ctx context.Context, input *rpc.AddExpenseRequest) (*rpc.ExpenseResult, error) {
+	row := input.GetExpense()
+	expense, err := domain.NewTransaction(row.GetCategory(), row.GetAmount(), row.GetDescription(), row.GetDate())
+	if err != nil {
+		return nil, err
+	}
+	stored, replayed, err := s.app.AddExpense(ctx, session.Owner(ctx), expense, input.GetKey())
+	if err != nil {
+		return nil, err
+	}
+	return &rpc.ExpenseResult{Expense: expenseMessage(stored), Replayed: replayed}, nil
+}
+
+func expenseMessage(e domain.Transaction) *rpc.Expense {
+	return &rpc.Expense{Id: e.ID, Category: e.Category, Date: e.Date, Amount: e.Amount.String(), Description: e.Description}
+}
+
+func (s *Server) ListExpenses(ctx context.Context, input *rpc.Period) (*rpc.Expenses, error) {
+	period, err := domain.ParsePeriod(input.GetFrom(), input.GetTo(), true)
+	if err != nil {
+		return nil, err
+	}
+	expenses, err := s.app.Expenses(ctx, session.Owner(ctx), period)
+	if err != nil {
+		return nil, err
+	}
+	out := &rpc.Expenses{}
+	for _, expense := range expenses {
+		out.Items = append(out.Items, expenseMessage(expense))
+	}
+	return out, nil
+}
+
+func (s *Server) Report(ctx context.Context, input *rpc.Period) (*rpc.Summary, error) {
+	period, err := domain.ParsePeriod(input.GetFrom(), input.GetTo(), false)
+	if err != nil {
+		return nil, err
+	}
+	report, err := s.app.Report(ctx, session.Owner(ctx), period)
+	if err != nil {
+		return nil, err
+	}
+	out := &rpc.Summary{From: report.From, To: report.To, Months: report.Months, Total: report.Total}
+	for _, category := range report.Categories {
+		out.Categories = append(out.Categories, &rpc.CategoryTotal{Category: category.Category, Spent: category.Spent,
+			Limit: category.Limit, Remaining: category.Remaining, UsedPercent: category.UsedPercent})
+	}
+	return out, nil
+}
+
+func (s *Server) ImportCSV(ctx context.Context, input *rpc.ImportRequest) (*rpc.ImportResult, error) {
+	result, err := s.app.ImportCSV(ctx, session.Owner(ctx), input.GetKey(), input.GetCsv())
+	if err != nil {
+		return nil, err
+	}
+	out := &rpc.ImportResult{Read: int32(result.Read), Added: int32(result.Added),
+		Replayed: int32(result.Replayed), Rejected: int32(result.Rejected)}
+	for _, row := range result.Errors {
+		if p, ok := problem.From(translate(row.Err)); ok {
+			out.Errors = append(out.Errors, &rpc.RowError{Row: int32(row.Row), Error: p.Detail()})
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) ExportCSV(ctx context.Context, input *rpc.Period) (*rpc.CSV, error) {
+	period, err := domain.ParsePeriod(input.GetFrom(), input.GetTo(), true)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.app.ExportCSV(ctx, session.Owner(ctx), period)
+	if err != nil {
+		return nil, err
+	}
+	return &rpc.CSV{Data: data}, nil
 }

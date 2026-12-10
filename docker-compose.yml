@@ -1,92 +1,107 @@
-name: cashcraft-hw12
-
 services:
   db:
-    image: postgres:16-alpine
+    image: cashcraft-final-db:local
+    build: {context: ., target: db}
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-cashapp}
-    ports:
-      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+      POSTGRES_USER: postgres
+      POSTGRES_DB: cashcraft
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env}
+      LEDGER_DB_PASSWORD: ${LEDGER_DB_PASSWORD:?set LEDGER_DB_PASSWORD in .env}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - final_postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
-      interval: 2s
-      timeout: 3s
-      retries: 20
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      timeout: 3s
-      retries: 20
-
-  migrate:
-    build:
-      context: ./ledger
-      target: migrate
-    environment:
-      GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: ${COMPOSE_DATABASE_URL:-host=db port=5432 sslmode=disable}
-      PGUSER: ${POSTGRES_USER:-postgres}
-      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      PGDATABASE: ${POSTGRES_DB:-cashapp}
-    command: ["up"]
-    depends_on:
-      db:
-        condition: service_healthy
-
-  ledger:
-    stop_grace_period: 12s
-    build:
-      context: ./ledger
-    environment:
-      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
-      DB_HOST: db
-      DB_PORT: "5432"
-      DB_USER: ${POSTGRES_USER:-postgres}
-      DB_PASS: ${POSTGRES_PASSWORD:-postgres}
-      DB_NAME: ${POSTGRES_DB:-cashapp}
-      DB_SSLMODE: disable
-      REDIS_ADDR: redis:6379
-      REDIS_DB: "${REDIS_DB:-0}"
-      REDIS_KEY_PREFIX: "${REDIS_KEY_PREFIX:-cashcraft:}"
-      LEDGER_LISTEN_ADDR: ":50051"
-    depends_on:
-      db:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-
-  gateway:
-    stop_grace_period: 12s
-    build:
-      context: .
-      dockerfile: gateway/Dockerfile
-    ports:
-      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_HOST_PORT:-8080}:8080"
-    environment:
-      LEDGER_ADDR: ${LEDGER_COMPOSE_ADDR:-ledger:50051}
-      GATEWAY_ADDR: ":8080"
-      GATEWAY_REQUEST_TIMEOUT: ${GATEWAY_REQUEST_TIMEOUT:-2s}
-    depends_on:
-      db:
-        condition: service_healthy
-      ledger:
-        condition: service_started
-    healthcheck:
-      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:8080/ready"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cashcraft"]
       interval: 2s
       timeout: 3s
       retries: 15
 
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    image: cashcraft-final-migrate:local
+    build: {context: ., target: migrate}
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: host=db port=5432 dbname=cashcraft user=postgres sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  auth:
+    stop_grace_period: 12s
+    image: cashcraft-final-auth:local
+    build: {context: ., target: auth}
+    environment:
+      DB_HOST: db
+      DB_PASSWORD: ${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?generate an Ed25519 key pair}
+      JWT_TTL: ${JWT_TTL:-30m}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  ledger:
+    stop_grace_period: 12s
+    image: cashcraft-final-ledger:local
+    build: {context: ., target: ledger}
+    environment:
+      DB_HOST: db
+      DB_PASSWORD: ${LEDGER_DB_PASSWORD:?set LEDGER_DB_PASSWORD in .env}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?generate an Ed25519 key pair}
+      REDIS_ADDR: redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+
+  gateway:
+    stop_grace_period: 12s
+    image: cashcraft-final-gateway:local
+    build: {context: ., target: gateway}
+    environment:
+      AUTH_TARGET: auth:50052
+      LEDGER_TARGET: ledger:50051
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?generate an Ed25519 key pair}
+      GATEWAY_REQUEST_TIMEOUT: ${GATEWAY_REQUEST_TIMEOUT:-5s}
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      auth:
+        condition: service_started
+      ledger:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:8080/ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  https:
+    image: caddy:2-alpine
+    profiles: [public]
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      gateway:
+        condition: service_healthy
+
 volumes:
-  postgres_data:
+  final_postgres_data:
+  caddy_data:
+  caddy_config:

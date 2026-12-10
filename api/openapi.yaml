@@ -1,0 +1,318 @@
+openapi: 3.1.0
+info:
+  title: Cashcraft API
+  version: 1.0.0
+  description: Расходы в рублях, месячные бюджеты и отчёты владельца JWT.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearer: []
+paths:
+  /ping:
+    get:
+      summary: Проверить доступность Gateway
+      security: []
+      responses:
+        '200':
+          description: Gateway отвечает
+          content:
+            text/plain:
+              schema: {type: string, const: pong}
+  /api/auth/register:
+    post:
+      summary: Зарегистрировать аккаунт
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/Credentials'
+      responses:
+        '201':
+          description: Аккаунт создан
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, email]
+                properties:
+                  id: {type: string}
+                  email: {type: string, format: email}
+        '400': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/login:
+    post:
+      summary: Получить JWT
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/Credentials'
+      responses:
+        '200':
+          description: Токен и время жизни в секундах
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in]
+                properties:
+                  access_token: {type: string}
+                  token_type: {type: string, const: Bearer}
+                  expires_in: {type: integer, minimum: 1}
+        '401': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/budgets:
+    get:
+      summary: Получить собственные бюджеты
+      parameters:
+        - name: month
+          in: query
+          schema: {$ref: '#/components/schemas/Month'}
+      responses:
+        '200':
+          description: Бюджеты в порядке месяца и нормализованной категории
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Budget'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      summary: Установить месячный лимит категории
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Budget'}
+      responses:
+        '201': {$ref: '#/components/responses/Budget'}
+        '200': {$ref: '#/components/responses/Budget'}
+        '409':
+          description: Новый лимит ниже месячной суммы расходов
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/transactions:
+    get:
+      summary: Получить собственные расходы в порядке убывания даты и ID
+      description: Передайте обе границы включительно или опустите обе.
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+      responses:
+        '200':
+          description: Список расходов
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Expense'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      summary: Провести расход
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Повтор с тем же ключом и теми же данными возвращает прежний ID.
+          schema: {$ref: '#/components/schemas/OperationKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExpenseInput'}
+      responses:
+        '201': {$ref: '#/components/responses/Expense'}
+        '200':
+          description: Повтор ранее проведённого расхода
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Expense'}
+        '409':
+          description: Превышен лимит или ключ повторно использован с другими данными
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              example:
+                error: {code: BUDGET_EXCEEDED, message: budget exceeded, requested: '500.00', remaining: '260.00'}
+                request_id: example-request
+        default: {$ref: '#/components/responses/Error'}
+  /api/reports/summary:
+    get:
+      summary: Получить сводку за включительный период
+      description: В расчёт доли входят полные лимиты затронутых месяцев.
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: string, format: date}}
+        - {name: to, in: query, required: true, schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: Отчёт за период
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Summary'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/transactions/import.csv:
+    post:
+      summary: Импортировать CSV
+      description: |
+        UTF-8, запятая, заголовок date,category,amount,description. До 1 МиБ и 1000 строк.
+        Номера начинаются с 1 после заголовка. Сохраняются корректные строки в порядке файла.
+        Повтор с тем же ключом и теми же байтами учитывает уже проведённые строки отдельно.
+        Ранее отклонённые строки проверяются снова.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: {$ref: '#/components/schemas/OperationKey'}
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Сводка со статусом каждой отклонённой строки
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ImportResult'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/transactions/export.csv:
+    get:
+      summary: Выгрузить расходы владельца в UTF-8 CSV
+      description: Передайте обе границы включительно или опустите обе.
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+      responses:
+        '200':
+          description: CSV с заголовком date,category,amount,description
+          content:
+            text/csv:
+              schema: {type: string, format: binary}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+  parameters:
+    From: {name: from, in: query, schema: {type: string, format: date}}
+    To: {name: to, in: query, schema: {type: string, format: date}}
+  requestBodies:
+    Credentials:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [email, password]
+            properties:
+              email: {type: string, format: email, maxLength: 254}
+              password:
+                type: string
+                format: password
+                description: От 12 до 128 байт в UTF-8.
+  responses:
+    Error:
+      description: Ошибка запроса, авторизации или обработки с идентификатором запроса
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    Budget:
+      description: Лимит сохранён
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Budget'}
+    Expense:
+      description: Расход проведён
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Expense'}
+  schemas:
+    Money:
+      type: string
+      pattern: '^[0-9]+(\.[0-9]{1,2})?$'
+      examples: ['1250.50']
+    OperationKey:
+      type: string
+      pattern: '^[a-zA-Z0-9_.-]{1,128}$'
+    Month:
+      type: string
+      pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$'
+    Budget:
+      type: object
+      additionalProperties: false
+      required: [category, month, limit]
+      properties:
+        category: {type: string, minLength: 1, maxLength: 100}
+        month: {$ref: '#/components/schemas/Month'}
+        limit: {$ref: '#/components/schemas/Money'}
+    ExpenseInput:
+      type: object
+      additionalProperties: false
+      required: [date, category, amount]
+      properties:
+        date: {type: string, format: date}
+        category: {type: string, minLength: 1, maxLength: 100}
+        amount: {$ref: '#/components/schemas/Money'}
+        description: {type: string, maxLength: 500}
+    Expense:
+      type: object
+      required: [id, date, category, amount, description]
+      properties:
+        id: {type: string, pattern: '^[0-9]+$'}
+        date: {type: string, format: date}
+        category: {type: string}
+        amount: {$ref: '#/components/schemas/Money'}
+        description: {type: string}
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        field: {type: string}
+        requested: {$ref: '#/components/schemas/Money'}
+        remaining: {$ref: '#/components/schemas/Money'}
+    ErrorEnvelope:
+      type: object
+      required: [error, request_id]
+      properties:
+        error: {$ref: '#/components/schemas/ErrorDetail'}
+        request_id: {type: string}
+    Category:
+      type: object
+      required: [category, spent, limit, remaining, used_percent]
+      properties:
+        category: {type: string}
+        spent: {$ref: '#/components/schemas/Money'}
+        limit: {type: ['string', 'null']}
+        remaining: {type: ['string', 'null']}
+        used_percent: {type: ['number', 'null'], minimum: 0}
+    Summary:
+      type: object
+      required: [from, to, months, total, categories]
+      properties:
+        from: {type: string, format: date}
+        to: {type: string, format: date}
+        months:
+          type: array
+          items: {$ref: '#/components/schemas/Month'}
+        total: {$ref: '#/components/schemas/Money'}
+        categories:
+          type: array
+          items: {$ref: '#/components/schemas/Category'}
+    ImportResult:
+      type: object
+      required: [read, added, replayed, rejected, errors]
+      properties:
+        read: {type: integer, minimum: 0}
+        added: {type: integer, minimum: 0}
+        replayed: {type: integer, minimum: 0}
+        rejected: {type: integer, minimum: 0}
+        errors:
+          type: array
+          items:
+            type: object
+            required: [row, error]
+            properties:
+              row: {type: integer, minimum: 1}
+              error: {$ref: '#/components/schemas/ErrorDetail'}

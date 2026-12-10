@@ -1,350 +1,189 @@
-# Cashcraft: бюджеты и расходы
+# Cashcraft
 
-Cashcraft хранит бюджеты и расходы в PostgreSQL и кеширует сводные отчёты
-в Redis на 30 секунд. Два Go-модуля, `gateway` и `ledger`, объединены в `go.work`.
-Локальный `replace` в Gateway позволяет собрать модуль и без Go workspace.
+Cashcraft учитывает расходы в рублях, проверяет месячные бюджеты и строит отчёт
+за выбранные даты. Google Таблицы служат интерфейсом для отправки расходов,
+установки лимитов и просмотра отчёта.
 
-## Архитектура
-
-Gateway принимает HTTP-запросы и вызывает Ledger по gRPC. Ledger проверяет
-бюджеты и сохраняет расходы в PostgreSQL. Отчёты кешируются в Redis.
-
-| Пакет | Ответственность |
+| Компонент | Назначение |
 | --- | --- |
-| `proto/ledger/v1` | Контракт `LedgerService` для бюджетов, транзакций, отчёта и импорта |
-| `gateway/internal/api` | HTTP, JSON, дедлайны и отображение ошибок |
-| `gateway/internal/ledgerclient` | gRPC-клиент и преобразование моделей |
-| `ledger/internal/grpcapi` | gRPC-сервер и проверка готовности хранилищ |
-| `ledger/internal/service` | Правила бюджета, импорт через пул воркеров и конкурентный расчёт отчёта |
-| `ledger/internal/repository/pg` | PostgreSQL и транзакции с блокировкой по категории |
+| Gateway | HTTP, проверка JWT, преобразование запросов и ошибок gRPC |
+| Auth | Регистрация, хеширование паролей Argon2id, выпуск JWT Ed25519 |
+| Ledger | Бюджеты, расходы, отчёты, повтор запросов и CSV |
+| PostgreSQL и Redis | Раздельные SQL-схемы и роли для Auth и Ledger, кеш отчётов в Redis |
 
-По gRPC деньги передаются целым числом копеек, даты — строкой `YYYY-MM-DD`.
-Проверка лимита и запись расхода выполняются в одной транзакции Ledger.
-После фиксации расхода меняется версия кеша отчётов.
+[OpenAPI](api/openapi.yaml) · [gRPC-контракты](api/rpc/cashcraft.proto) · [Google Таблицы](sheets/README.md) · [Чек-лист](docs/requirements.md)
 
-## Запуск в Docker Compose
+## Локальный запуск
 
-Выполните команды из корня проекта. Понадобится Docker с Compose v2.
+Понадобятся Docker с Compose v2 и Go 1.24+ для генератора ключей и локальных
+тестов. Выполняйте команды из корня репозитория.
 
 ```bash
 cp .env.example .env
-make compose-up
+go run ./auth/cmd/keygen
+```
+
+Заполните в `.env` три разных пароля PostgreSQL и две строки ключей из вывода
+генератора. В PowerShell используйте `Copy-Item .env.example .env`.
+`JWT_PRIVATE_KEY` используется только сервисом Auth. Gateway и Ledger
+проверяют подпись по `JWT_PUBLIC_KEY`. По умолчанию токен действует 30 минут.
+
+```bash
+docker compose up -d --build --wait
 docker compose ps -a
 curl -fsS http://localhost:8080/ping
-curl -fsS http://localhost:8080/ready
 ```
 
-В PowerShell используйте `Copy-Item .env.example .env`,
-`docker compose up -d --build --wait` и `curl.exe`.
-
-Compose ждёт готовности PostgreSQL и Redis. Контейнер `migrate` применяет
-миграции Goose и завершается с кодом 0, затем запускается Ledger.
-Gateway становится `healthy`, когда проверка Ledger и его хранилищ
-через gRPC проходит. `/ping` возвращает `pong`, `/ready` и `/healthz`
-возвращают `200 {"status":"ok"}` или `503` при отказе зависимости.
+Goose запускается в одноразовом контейнере `migrate` после healthcheck базы.
+Код выхода `0` означает, что Auth и Ledger могут стартовать. `/ping` отвечает
+`pong`. PostgreSQL, Redis и gRPC-сервисы доступны внутри сети Compose. Локальный
+HTTP-порт настраивается через `GATEWAY_PORT`.
 
 ```bash
-docker compose exec -T gateway wget -Y off -qO- http://127.0.0.1:8080/ready
-make logs
-make compose-down
+docker compose logs migrate ledger gateway
+docker compose down
 ```
 
-Имя проекта Compose — `cashcraft-hw12`. Том `postgres_data` сохраняется
-при остановке. Инструкция для виртуальной машины описана в
-[README_DEPLOY.md](gateway/README_DEPLOY.md). PostgreSQL и Redis доступны с хоста только по loopback
-для локальных миграций и тестов. gRPC доступен внутри сети Compose.
+`down` сохраняет том `final_postgres_data`. Финальный проект использует новую
+схему с владельцами расходов. Данные из учебного тома ДЗ №11 можно перенести
+через CSV по своему аккаунту.
 
-| Переменная | Значение по умолчанию и назначение |
-| --- | --- |
-| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `postgres`, `postgres`, `cashapp`. Реквизиты учебной БД. |
-| `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `GATEWAY_HOST_PORT` | `5432`, `6379`, `8080`. Порты на хосте. |
-| `GATEWAY_BIND` | `127.0.0.1`. Интерфейс хоста для проброса HTTP-порта. |
-| `DATABASE_URL` | Хостовый DSN для Goose и локального Ledger. При смене реквизитов или порта PostgreSQL скорректируйте DSN. |
-| `COMPOSE_DATABASE_URL` | Необязательный общий DSN для миграций и Ledger внутри Compose. По умолчанию используются реквизиты `db`. |
-| `LEDGER_LISTEN_ADDR` | `:50051`. Адрес прослушивания локального Ledger. |
-| `LEDGER_ADDR` | `localhost:50051`. Адрес Ledger для локального Gateway. Для Compose используется `LEDGER_COMPOSE_ADDR`, по умолчанию `ledger:50051`. |
-| `REDIS_ADDR`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `localhost:6379`, БД `0`, префикс `cashcraft:`. В Compose Ledger обращается к `redis:6379`. |
-| `GATEWAY_ADDR`, `GATEWAY_REQUEST_TIMEOUT` | `:8080` и `2s`. HTTP-дедлайн передаётся в gRPC. |
+Если Docker использует HTTPS-прокси с собственным CA, передайте сборщику PEM
+с доверенной цепочкой как секрет BuildKit `build_ca` для сборок `auth`,
+`ledger`, `gateway` и `migrate`. Секрет читается во время загрузки Go-модулей.
 
-### Сборка и генерация
+## Публичный HTTPS для Google Таблиц
 
-Для локальной сборки нужен Go 1.24 или новее. Для генерации используйте
-`protoc` 30.2 и плагины версий, зафиксированных в Makefile.
+### Tuna
 
-```bash
-make proto-tools
-make proto
-make build
+Поднимите Compose по инструкции локального запуска и проверьте
+`http://127.0.0.1:8080/ping`. Если в `.env` изменён `GATEWAY_PORT`,
+подставьте его в URL и команду Tuna. Используйте `GATEWAY_BIND=127.0.0.1`.
+Установите [Tuna CLI](https://tuna.am/docs/tunnels/) и возьмите выданный
+аккаунту постоянный поддомен из кабинета. Выполните команды в отдельном терминале.
+
+```text
+tuna login
+tuna http 127.0.0.1:8080 --subdomain=ВАШ_ПОДДОМЕН
 ```
 
-Сгенерированные пакеты в `ledger/ledger/v1` и `gateway/ledger/v1`
-входят в репозиторий. Образы можно собрать отдельно.
+Возьмите HTTPS-адрес из вывода Tuna. По пути `/ping` должен прийти
+`200` с телом `pong`, а запрос к `/api/budgets` без токена должен
+вернуть `401`. В PowerShell для проверки используйте `curl.exe -i`.
+Укажите HTTPS-адрес в меню **Cashcraft → Указать адрес API** в личной
+копии таблицы. Все операции с бюджетами, расходами и отчётом идут на
+один Gateway. [Документация HTTP-туннелей Tuna](https://tuna.am/docs/tunnels/http/)
+
+Постоянный поддомен сохраняет адрес при перезапуске. Для проверки
+преподавателем нужны работающие Compose и Tuna на включённом компьютере.
+Для проверки в произвольное время запустите их на постоянно доступном хосте.
+
+### Caddy на сервере
+
+Для запуска и проверки Gateway на виртуальной машине см. [развёртывание на ВМ](gateway/README_DEPLOY.md).
+
+На сервере с Docker направьте DNS своего домена на сервер, откройте входящие
+TCP-порты 80 и 443 и задайте `PUBLIC_HOST=finance.example.com` в `.env`.
+Поднимите профиль `public`.
 
 ```bash
-docker build -t cashcraft-hw12-ledger:local ./ledger
-docker build -f gateway/Dockerfile -t cashcraft-hw12-gateway:local .
+docker compose --profile public up -d --build --wait
+curl -fsS https://finance.example.com/ping
 ```
 
-Если сборка идёт через HTTPS-прокси, её этапы загрузки Go-модулей принимают
-доверенный CA через секрет BuildKit `build_ca`.
+Caddy выдаёт TLS-сертификат и передаёт запросы Gateway. Скопируйте этот
+HTTPS-адрес в личную копию таблицы и установите триггер с помощью
+[инструкции](sheets/README.md).
 
-### Запуск Go и миграции с хоста
+## Защищённый запрос
 
-```bash
-make up
-make tools
-make migrate-up
-```
-
-`make up` запускает PostgreSQL и Redis. `make migrate-up` и `make migrate-down`
-читают экспортированный `DATABASE_URL` или значение из `.env`.
-DSN по умолчанию — `postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable`.
-
-Для локального запуска экспортируйте нужные значения `.env` в окружение.
-В одном терминале выполните `make run-ledger`, в другом — `make run-gateway`.
-`make migrate-down` откатывает одну миграцию и удаляет данные затронутой
-таблицы. Выполняйте его при остановленных приложениях.
-
-## HTTP API
-
-| Метод | Путь | Результат |
-| --- | --- | --- |
-| POST | `/api/budgets` | Создание или обновление бюджета, 201 |
-| GET | `/api/budgets` | Бюджеты по категориям, 200 |
-| POST | `/api/transactions` | Новый расход, 201; превышение бюджета — 409 |
-| GET | `/api/transactions` | Расходы по `date DESC, id DESC`, 200 |
-| POST | `/api/transactions/bulk?workers=4` | Пакетный импорт расходов со сводкой, 200 |
-| GET | `/api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` | Суммы по категориям за включительный период, 200 |
+Открыты `GET /ping`, регистрация и вход. Остальные маршруты требуют JWT.
+Суммы передаются десятичными строками с точкой. Дата — `YYYY-MM-DD`, месяц
+бюджета — `YYYY-MM`.
 
 ```bash
-curl -i -X POST http://localhost:8080/api/budgets \
+API=http://localhost:8080
+# Подставьте свои тестовые учётные данные. jq извлекает JWT из ответа.
+CREDS='{"email":"demo@example.test","password":"change-this-demo-pass"}'
+curl -fsS "$API/api/auth/register" -H 'Content-Type: application/json' -d "$CREDS"
+TOKEN=$(curl -fsS "$API/api/auth/login" -H 'Content-Type: application/json' -d "$CREDS" | jq -r .access_token)
+
+curl -fsS "$API/api/budgets" -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"category":"Продукты","limit":5000.00}'
-curl -i -X POST http://localhost:8080/api/transactions \
-  -H 'Content-Type: application/json' \
-  -d '{"amount":1250.50,"category":"Продукты","description":"Покупка в магазине","date":"2026-01-15"}'
-curl -sS http://localhost:8080/api/budgets
-curl -sS http://localhost:8080/api/transactions
+  -d '{"category":"Транспорт","month":"2026-12","limit":"3000.00"}'
+
+curl -fsS "$API/api/transactions" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: december-pass' \
+  -d '{"category":"Транспорт","date":"2026-12-01","amount":"2240.00","description":"Проездной"}'
+
+curl -fsS "$API/api/budgets?month=2026-12" -H "Authorization: Bearer $TOKEN"
+curl -fsS "$API/api/transactions" -H "Authorization: Bearer $TOKEN"
+curl -fsS "$API/api/reports/summary?from=2026-12-01&to=2026-12-31" -H "Authorization: Bearer $TOKEN"
+
+curl -fsS "$API/api/transactions/import.csv" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: text/csv' -H 'Idempotency-Key: december-bank-file' \
+  --data-binary @examples/december.csv
+curl -fsS "$API/api/transactions/export.csv?from=2026-12-01&to=2026-12-31" \
+  -H "Authorization: Bearer $TOKEN" -o transactions.csv
 ```
 
-Ошибки API имеют формат `{"error":"..."}`: 400 — валидация или неверный JSON,
-409 — `budget exceeded`, 500 — внутренняя ошибка. Ответы API, включая 404/405,
-имеют `Content-Type: application/json; charset=utf-8`. Для старого проверочного
-маршрута `/ping` сохранено текстовое тело `pong`. Middleware журналирует метод,
-путь и длительность каждого запроса.
+Пустые списки возвращаются как `[]`. Ошибки содержат `error.code`,
+`error.message` и `request_id`. Превышение бюджета даёт `409 BUDGET_EXCEEDED`
+с запрошенной суммой и остатком. `503` означает, что gRPC-сервис недоступен.
+При истечении общего лимита Gateway возвращает `504 TIMEOUT`.
+Параметр `GATEWAY_REQUEST_TIMEOUT` по умолчанию равен `5s`.
 
-Например, для февральских расходов `350.00` на книги и `89.50` на транспорт
-запрос и ответ выглядят так.
+## Что проверить на защите
+
+- **Одна покупка из двух.** В декабре у «Транспорта» бюджет 3 000 ₽ и расход
+  2 240 ₽. Два одновременных запроса по 500 ₽ дают один `201` и один `409`.
+  Блокировка строки владельца действует в PostgreSQL, в том числе для разных
+  экземпляров Ledger и для изменения бюджета. Отчёт показывает 2 740 ₽ и 91,33 %.
+- **Безопасный повтор.** Повтор успешного запроса с прежним ключом даёт `200`
+  и прежний ID. Импорт [december.csv](examples/december.csv) на этом шаге
+  проводит 260 ₽ и возвращает два отказа. Повтор того же файла с тем же
+  ключом учитывает проведённую строку в `replayed`. Изменённый файл
+  с прежним ключом даёт `409`. При таймауте уже проведённые строки
+  сохраняются, поэтому для повтора используйте прежний ключ и файл.
+- **Отчёт и выгрузка.** В отчёт входят расходы по обеим границам периода.
+  Знаменатель процента — сумма полных месячных лимитов. Если в одном
+  из месяцев категория имеет расходы без бюджета, доля и остаток равны
+  `null`. После импорта итог и сумма в CSV составляют 3 000 ₽.
+  Повторный отчёт даёт `cache=hit` в логах Ledger. Запись расхода или
+  изменение бюджета повышает версию владельца и приводит к `cache=miss`.
+  TTL отчёта — пять минут.
+
+[Короткая запись локального прогона](examples/demo.mp4) показывает работу Apps Script
+на модели ячеек и запросы к реальному API. Для прогона модели отдельно используйте
+`API_URL=http://localhost:8080 node scripts/check-sheets.js`.
+
+Автоматически пройти этот сценарий от регистрации до выгрузки можно командой
+`make smoke`. Скрипт создаёт отдельные тестовые аккаунты при каждом запуске.
+Для другого адреса задайте `API_URL`. В таблице используются те же операции.
+Проверьте настройку и запись через флажок по инструкции Google Таблиц.
+
+## Проверки
 
 ```bash
-curl -sS 'http://localhost:8080/api/reports/summary?from=2026-02-01&to=2026-02-28'
-```
-
-```json
-{
-  "from": "2026-02-01",
-  "to": "2026-02-28",
-  "total": 439.50,
-  "by_category": [
-    {"category": "Книги", "amount": 350.00},
-    {"category": "Транспорт", "amount": 89.50}
-  ]
-}
-```
-
-Обе границы обязательны. Некорректные даты дают `400` с описанием ошибки.
-За период без расходов API возвращает нулевой итог и пустой массив категорий.
-Другие примеры запросов приведены в [инструкции Gateway](gateway/README.md).
-
-## Пакетный импорт расходов
-
-`POST /api/transactions/bulk` принимает JSON-массив с теми же полями, что и
-одиночный запрос. Параметр `workers` принимает целое число от 1 до 8, по
-умолчанию 4. Gateway полностью разбирает тело до начала импорта. Неверный
-параметр или JSON возвращает `400`. Ограничение тела составляет 1 МиБ.
-
-Для каждой строки Ledger применяет обычную проверку суммы, даты и бюджета.
-После полного прохода API возвращает `200` со сводкой, в том числе когда
-отклонены все строки. Индексы в `errors` начинаются с нуля и идут по
-возрастанию. Пустой массив даёт нулевые счётчики и `"errors":[]`.
-
-На чистой учебной базе установите лимит `1000.00` и запишите январский расход
-`650.00`. Затем отправьте две февральские покупки на оставшиеся `350.00`
-вместе с расходом на транспорт и строкой с отрицательной суммой.
-
-```bash
-curl -sS http://localhost:8080/api/budgets \
-  -H 'Content-Type: application/json' \
-  -d '{"category":"Книги","limit":1000.00}'
-
-curl -sS http://localhost:8080/api/transactions \
-  -H 'Content-Type: application/json' \
-  -d '{"category":"Книги","amount":650.00,"date":"2026-01-31"}'
-
-curl -sS 'http://localhost:8080/api/transactions/bulk?workers=1' \
-  -H 'Content-Type: application/json' \
-  -d '[
-    {"category":"Книги","amount":350.00,"date":"2026-02-01"},
-    {"category":"Книги","amount":350.00,"date":"2026-02-02"},
-    {"category":"Транспорт","amount":89.50,"date":"2026-02-02"},
-    {"category":"Кофе","amount":-10.00,"date":"2026-02-02"}
-  ]'
-```
-
-```json
-{
-  "accepted": 2,
-  "rejected": 2,
-  "errors": [
-    {"index": 1, "error": "budget exceeded"},
-    {"index": 3, "error": "amount must be between 0.01 and 999999999999.99"}
-  ]
-}
-```
-
-Для проверки с `workers=4` повторите сценарий с новой категорией бюджета.
-Одна из двух покупок пройдёт, поэтому индекс ошибки бюджета будет `0` или
-`1`. Итоги составят два принятых и два отклонённых расхода, а сумма по
-категории с лимитом достигнет ровно `1000.00`.
-
-При отмене выдача заданий останавливается, а Ledger собирает результаты уже
-начатых операций. Gateway использует общий ответ `504` с телом
-`{"error":"request canceled or timed out"}`. Успешно записанные расходы
-остаются в PostgreSQL. Перед повторной отправкой после `504` проверьте список
-расходов, чтобы избежать дубликатов.
-
-## Таймауты запросов
-
-Gateway задаёт общий лимит `2s` на обработку каждого запроса. Переменная
-`GATEWAY_REQUEST_TIMEOUT` принимает положительную длительность Go, например
-`1500ms` или `5s`. Неверное значение останавливает запуск Gateway с ошибкой.
-
-По истечении дедлайна Gateway возвращает `504 Gateway Timeout` с JSON
-`{"error":"request canceled or timed out"}`. При разрыве соединения контекст
-также отменяется, чтобы PostgreSQL и горутины отчёта завершили работу.
-
-Для проверки запустите Gateway с коротким таймаутом и свежим префиксом кеша.
-
-```bash
-GATEWAY_REQUEST_TIMEOUT=1s REDIS_KEY_PREFIX="cashcraft:timeout:$(date +%s):" \
-  docker compose up -d --wait ledger gateway
-```
-
-В отдельном терминале подключитесь к локальной тестовой БД.
-
-```bash
-docker compose exec db psql -U postgres -d cashapp
-```
-
-В сессии PostgreSQL оставьте открытой транзакцию с блокировкой таблицы.
-
-```sql
-BEGIN;
-LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;
-```
-
-В третьем терминале выполните запрос. Ожидается `504` и JSON-ошибка.
-
-```bash
-curl -i 'http://localhost:8080/api/reports/summary?from=2026-02-01&to=2026-02-28'
-```
-
-В логе Ledger появится `report calculation stopped` с причиной отмены.
-Выполните `ROLLBACK` в сессии PostgreSQL, перезапустите Gateway с обычным
-таймаутом через `docker compose up -d --force-recreate --wait gateway` и
-повторите запрос. Ожидается `200`. У короткого запроса таймаут
-может наступить раньше первого тика heartbeat.
-
-## Правила и хранение
-
-- `Transaction` и `Budget` реализуют `Validatable`. Методы `Validate` возвращают
-  ошибки и не пишут в журнал; функция `CheckValid` работает с обоими типами.
-- Расход должен быть положительным. Нулевые и отрицательные суммы отклоняются,
-  как требуется в ДЗ №4 и №6. SQL-проверка `amount <> 0` оставлена по схеме ДЗ №7;
-  прикладная валидация намеренно строже ограничения таблицы.
-- Категория обязательна, дата расхода — корректная `YYYY-MM-DD`. Лимит бюджета
-  положительный. В JSON деньги передаются числами с точкой и не более чем двумя
-  дробными знаками, без экспоненциальной записи.
-- Деньги хранятся в Go целым количеством копеек, в БД — `NUMERIC(14,2)`.
-  Погрешностей вычислений через `float64` нет.
-- Повторная запись бюджета выполняет UPSERT. Без бюджета расходы разрешены.
-  При наличии бюджета сумма всех расходов категории вместе с новым расходом
-  не должна превышать лимит. Равенство разрешено, бюджет не привязан к месяцу.
-- Проверка лимита и INSERT идут в одной SQL-транзакции. Изменение бюджета и
-  добавление расхода используют одну advisory-блокировку категории, защищая
-  лимит от параллельных запросов.
-- Отчёт кешируется в Redis на 30 секунд. В журнале видны `cache=miss` и
-  `cache=hit`. После записи расхода меняется версия ключей отчётов. Списки
-  бюджетов не кешируются: это необязательная часть задания.
-
-При отказе Redis во время работы отчёт читается из PostgreSQL. Сохранённый
-расход не превращается в ошибку из-за неудачной инвалидации кеша; в таком случае
-старый отчёт может оставаться доступным до истечения TTL.
-
-Настройки `DATABASE_URL`, `DB_*`, `REDIS_*`, пул 10 open / 5 idle и загрузка
-бюджетов через `io.Reader` описаны в [ledger/README.md](ledger/README.md).
-
-## Тесты и покрытие
-
-```bash
-make build
 make test
 make coverage
-```
-
-Unit-тесты табличные, с `t.Run`; независимые проверки помечены `t.Parallel`.
-`make test` включает `-race` и `go vet`. Для `-race` нужен C-компилятор.
-`make coverage` создаёт `cover.out`, `cover.html` и печатает процент покрытия.
-
-Интеграционные тесты работают с настоящими PostgreSQL и Redis:
-
-```bash
-make up
-make tools
-TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable' \
-  make integration
-TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable' \
-  make coverage-integration
-```
-
-Тесты создают и удаляют отдельные схемы PostgreSQL; роли нужно право
-`CREATE SCHEMA`. Для Redis используется БД 15 с уникальными префиксами,
-без `FLUSHDB`. Для другой установки задайте `TEST_REDIS_ADDR` и при необходимости
-`TEST_REDIS_PASSWORD`. Общая обвязка `ledger/testsupport` готовит и очищает схему и ключи через `t.Cleanup`.
-
-Проверяются SQL-ограничения, up/down, UPSERT, положительные суммы, достижение
-лимита, отказ без вставки, конкурентные расходы, повторное подключение,
-импорт JSON, cache hit/miss, TTL, инвалидация и отказ Redis. HTTP-тесты проходят
-полную цепочку POST бюджета → POST расхода → GET → 409 через настоящий Ledger,
-а также проверяют DTO, заголовки и ошибки.
-
-```bash
-make migrate-up
+go tool cover -func=cover.out
 make smoke
 ```
 
-`make smoke` запускает два Go-процесса. Проверяются бюджет 1 000 ₽, расход
-600 ₽, отказ на 500 ₽ и пакет, в котором приняты 100 ₽ и отклонена строка
-с неверной датой. Итог отчёта — 700 ₽. После остановки Ledger `/ping`
-продолжает отвечать, а `/ready` возвращает `503`. После перезапуска Ledger
-и Gateway сценарий сверяет сохранённые данные.
+`make test` запускает тесты с детектором гонок и `go vet`. Для проверки двух
+независимых соединений с PostgreSQL запустите тот же стенд с дополнительным
+файлом тестовых портов и передайте DSN **роли Ledger**.
 
-Для работающего стенда выполните `API_URL=http://localhost:8080 python3 scripts/smoke.py`.
-Сценарий оставляет тестовые записи в уникальной категории `smoke-...`.
-Локальные процессы используют Redis DB 15 (`SMOKE_REDIS_DB`).
+```bash
+docker compose -f docker-compose.yml -f deploy/test-ports.yml up -d --wait
+TEST_LEDGER_DATABASE_URL='postgres://cashcraft_ledger:YOUR_PASSWORD@127.0.0.1:55432/cashcraft?sslmode=disable' make integration
+```
 
-Для ручной проверки используйте новую категорию «Книги». Установите лимит
-`1000.00`, запишите `650.00` за январь и одновременно отправьте два февральских
-расхода по `350.00`. Ожидаются один `201` и один `409`. Февральский отчёт
-должен показать `350.00`, а список расходов этой категории — две записи
-на общую сумму `1000.00`.
+В репозитории приложен профиль [cover.out](cover.out), полученный запуском
+`make coverage-integration` с тем же DSN.
 
-Связь требований заданий с текущей реализацией приведена в
-[docs/requirements.md](docs/requirements.md).
-
-## Остановка
-
-`Ctrl+C` или `SIGTERM` даёт активным запросам время на завершение. Gateway закрывает gRPC-клиент, Ledger закрывает подключения к PostgreSQL и Redis.
-`docker compose down` или `make compose-down` останавливает стенд и сохраняет данные
-PostgreSQL в именованном томе `postgres_data`.
-`docker compose down -v` также удалит volume и все данные учебной БД.
+При локальном запуске процессов Go Auth и Ledger читают `DATABASE_URL` или
+`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSLMODE`.
+Gateway использует `AUTH_TARGET`, `LEDGER_TARGET` и `GATEWAY_ADDR`.
+Ledger использует `REDIS_ADDR` и при необходимости `REDIS_PASSWORD`.
