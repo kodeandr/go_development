@@ -3,6 +3,7 @@ FROM golang:1.26-alpine AS builder
 WORKDIR /src
 RUN --mount=type=bind,target=/src \
     --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=tmpfs,target=/tmp \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=secret,id=build_ca \
     if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi; \
@@ -31,9 +32,12 @@ EXPOSE 50052
 ENTRYPOINT ["/app/auth"]
 
 FROM runtime AS migrate
+USER root
 WORKDIR /migrations
 COPY --from=builder /out/goose /app/goose
 COPY --chmod=0444 ledger/migrations/*.sql /migrations/
+RUN chmod 0755 /migrations
+USER 65532:65532
 ENTRYPOINT ["/app/goose"]
 CMD ["-dir", "/migrations", "up"]
 

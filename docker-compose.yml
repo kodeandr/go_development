@@ -36,6 +36,7 @@ services:
         condition: service_healthy
 
   auth:
+    stop_grace_period: 12s
     image: cashcraft-final-auth:local
     build: {context: ., target: auth}
     environment:
@@ -48,6 +49,7 @@ services:
         condition: service_completed_successfully
 
   ledger:
+    stop_grace_period: 12s
     image: cashcraft-final-ledger:local
     build: {context: ., target: ledger}
     environment:
@@ -62,6 +64,7 @@ services:
         condition: service_started
 
   gateway:
+    stop_grace_period: 12s
     image: cashcraft-final-gateway:local
     build: {context: ., target: gateway}
     environment:
