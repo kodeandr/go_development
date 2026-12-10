@@ -46,9 +46,21 @@ function configureCashcraft() {
     ui.alert('Укажите HTTPS-адрес без пути, например https://finance.example.com');
     return;
   }
+  let response;
+  try {
+    response = UrlFetchApp.fetch(url + '/ping', {muteHttpExceptions: true, followRedirects: false});
+  } catch (err) {
+    ui.alert('Gateway недоступен. Проверьте запуск Docker Compose и туннеля.');
+    return;
+  }
+  if (response.getResponseCode() !== 200 || response.getContentText().trim() !== 'pong') {
+    ui.alert('По этому адресу Gateway не вернул pong. Проверьте адрес и порт туннеля.');
+    return;
+  }
   const props = PropertiesService.getUserProperties();
   if (props.getProperty(CASHCRAFT.url) !== url) props.deleteProperty(CASHCRAFT.token);
   props.setProperty(CASHCRAFT.url, url);
+  ui.alert('Gateway доступен.');
 }
 
 function showCashcraftLogin() {

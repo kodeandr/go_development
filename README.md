@@ -54,6 +54,32 @@ docker compose down
 
 ## Публичный HTTPS для Google Таблиц
 
+### Tuna
+
+Поднимите Compose по инструкции локального запуска и проверьте
+`http://127.0.0.1:8080/ping`. Если в `.env` изменён `GATEWAY_PORT`,
+подставьте его в URL и команду Tuna. Используйте `GATEWAY_BIND=127.0.0.1`.
+Установите [Tuna CLI](https://tuna.am/docs/tunnels/) и возьмите выданный
+аккаунту постоянный поддомен из кабинета. Выполните команды в отдельном терминале.
+
+```text
+tuna login
+tuna http 127.0.0.1:8080 --subdomain=ВАШ_ПОДДОМЕН
+```
+
+Возьмите HTTPS-адрес из вывода Tuna. По пути `/ping` должен прийти
+`200` с телом `pong`, а запрос к `/api/budgets` без токена должен
+вернуть `401`. В PowerShell для проверки используйте `curl.exe -i`.
+Укажите HTTPS-адрес в меню **Cashcraft → Указать адрес API** в личной
+копии таблицы. Все операции с бюджетами, расходами и отчётом идут на
+один Gateway. [Документация HTTP-туннелей Tuna](https://tuna.am/docs/tunnels/http/)
+
+Постоянный поддомен сохраняет адрес при перезапуске. Для проверки
+преподавателем нужны работающие Compose и Tuna на включённом компьютере.
+Для проверки в произвольное время запустите их на постоянно доступном хосте.
+
+### Caddy на сервере
+
 На сервере с Docker направьте DNS своего домена на сервер, откройте входящие
 TCP-порты 80 и 443 и задайте `PUBLIC_HOST=finance.example.com` в `.env`.
 Поднимите профиль `public`.
@@ -80,22 +106,22 @@ CREDS='{"email":"demo@example.test","password":"change-this-demo-pass"}'
 curl -fsS "$API/api/auth/register" -H 'Content-Type: application/json' -d "$CREDS"
 TOKEN=$(curl -fsS "$API/api/auth/login" -H 'Content-Type: application/json' -d "$CREDS" | jq -r .access_token)
 
-curl -fsS "$API/api/budgets" -H "Authorization: Bearer $TOKEN" \\
-  -H 'Content-Type: application/json' \\
+curl -fsS "$API/api/budgets" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
   -d '{"category":"Транспорт","month":"2026-12","limit":"3000.00"}'
 
-curl -fsS "$API/api/transactions" -H "Authorization: Bearer $TOKEN" \\
-  -H 'Content-Type: application/json' -H 'Idempotency-Key: december-pass' \\
+curl -fsS "$API/api/transactions" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: december-pass' \
   -d '{"category":"Транспорт","date":"2026-12-01","amount":"2240.00","description":"Проездной"}'
 
 curl -fsS "$API/api/budgets?month=2026-12" -H "Authorization: Bearer $TOKEN"
 curl -fsS "$API/api/transactions" -H "Authorization: Bearer $TOKEN"
 curl -fsS "$API/api/reports/summary?from=2026-12-01&to=2026-12-31" -H "Authorization: Bearer $TOKEN"
 
-curl -fsS "$API/api/transactions/import.csv" -H "Authorization: Bearer $TOKEN" \\
-  -H 'Content-Type: text/csv' -H 'Idempotency-Key: december-bank-file' \\
+curl -fsS "$API/api/transactions/import.csv" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: text/csv' -H 'Idempotency-Key: december-bank-file' \
   --data-binary @examples/december.csv
-curl -fsS "$API/api/transactions/export.csv?from=2026-12-01&to=2026-12-31" \\
+curl -fsS "$API/api/transactions/export.csv?from=2026-12-01&to=2026-12-31" \
   -H "Authorization: Bearer $TOKEN" -o transactions.csv
 ```
 

@@ -9,7 +9,12 @@ const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 const vm = require('node:vm');
 const gateway = (process.env.API_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
-const properties = new Map([['CASHCRAFT_API_URL', 'https://sheet-test.example']]);
+const properties = new Map([
+  ['CASHCRAFT_API_URL', 'https://old-sheet-test.example'],
+  ['CASHCRAFT_JWT', 'old-token'],
+]);
+let enteredURL = 'https://wrong-sheet-test.example';
+const messages = [];
 
 function createBook() {
   const sheets = new Map();
@@ -55,7 +60,16 @@ function createBook() {
 const book = createBook();
 let dropExpenseResponse = true;
 const mock = {
-  SpreadsheetApp: {getActive: () => book, flush() {}, getUi: () => ({alert(message) { throw new Error(message); }})},
+  SpreadsheetApp: {
+    getActive: () => book,
+    flush() {},
+    getUi: () => ({
+      Button: {OK: 'OK'},
+      ButtonSet: {OK_CANCEL: 'OK_CANCEL'},
+      prompt: () => ({getSelectedButton: () => 'OK', getResponseText: () => enteredURL}),
+      alert: (message) => messages.push(message),
+    }),
+  },
   PropertiesService: {getUserProperties: () => ({
     getProperty: (name) => properties.get(name),
     setProperty: (name, value) => properties.set(name, value),
@@ -64,10 +78,13 @@ const mock = {
   Utilities: {getUuid: randomUUID},
   LockService: {getDocumentLock: () => ({tryLock: () => true, waitLock() {}, releaseLock() {}})},
   UrlFetchApp: {fetch(url, request) {
+    if (url === 'https://wrong-sheet-test.example/ping') {
+      return {getResponseCode: () => 200, getContentText: () => '<html>Wrong service</html>'};
+    }
     const path = new URL(url).pathname + new URL(url).search;
     const args = ['--silent', '--show-error', '--max-time', '10', '--write-out', '\n%{http_code}',
-      '--request', request.method.toUpperCase(), gateway + path];
-    for (const [key, value] of Object.entries(request.headers)) args.push('-H', key + ': ' + value);
+      '--request', (request.method || 'get').toUpperCase(), gateway + path];
+    for (const [key, value] of Object.entries(request.headers || {})) args.push('-H', key + ': ' + value);
     if (request.payload) args.push('-H', 'Content-Type: ' + request.contentType, '--data-binary', request.payload);
     const raw = execFileSync('curl', args, {encoding: 'utf8'});
     const split = raw.lastIndexOf('\n');
@@ -81,6 +98,16 @@ const mock = {
 };
 vm.createContext(mock);
 vm.runInContext(readFileSync(join(__dirname, '..', 'sheets', 'Code.gs'), 'utf8'), mock);
+mock.configureCashcraft();
+assert.match(messages.pop(), /не вернул pong/);
+assert.equal(properties.get('CASHCRAFT_API_URL'), 'https://old-sheet-test.example');
+assert.equal(properties.get('CASHCRAFT_JWT'), 'old-token');
+enteredURL = 'https://sheet-test.example';
+mock.configureCashcraft();
+assert.equal(messages.pop(), 'Gateway доступен.');
+assert.equal(properties.get('CASHCRAFT_API_URL'), enteredURL);
+assert.equal(properties.has('CASHCRAFT_JWT'), false);
+console.log('Адрес Gateway сохраняется только после ответа pong.');
 mock.signInCashcraft('sheet-' + randomUUID() + '@example.test', 'test-' + randomUUID(), true);
 
 function submit(sheet, flag) {
@@ -109,6 +136,7 @@ const report = book.getSheetByName('Отчёт');
 report.getRange('B2').setValue('2026-12-01');
 report.getRange('B3').setValue('2026-12-31');
 mock.refreshCashcraftReport();
+assert.deepEqual(messages, []);
 assert.equal(report.getRange('B5').getValue(), 2240);
 assert.deepEqual(report.getRange(8, 1, 1, 4).getValues(), [['Транспорт', 2240, 3000, 760]]);
 console.log('Лист «Отчёт» → итог 2240.00 ₽, остаток 760.00 ₽.');
