@@ -4,6 +4,12 @@ Cashcraft учитывает расходы в рублях, проверяет 
 за выбранные даты. Google Таблицы служат интерфейсом для отправки расходов,
 установки лимитов и просмотра отчёта.
 
+## Демонстрация
+
+[Google Таблица Cashcraft](https://docs.google.com/spreadsheets/d/1cN2SCB9JDhwxfHJQyWhCvcOAcdc7K0lezbycf2IN5Zk/edit?usp=sharing) · [Видео с вводом расходов и обновлением отчёта (1 мин 2 с)](https://drive.google.com/file/d/1LW79HZCAHitNfPyP4BNE_mYAupgbAj8P/view?usp=sharing)
+
+Для проверки в своей копии таблицы [настройте подключение к API и триггер отправки](sheets/README.md).
+
 | Компонент | Назначение |
 | --- | --- |
 | Gateway | HTTP, проверка JWT, преобразование запросов и ошибок gRPC |
