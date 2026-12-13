@@ -1,4 +1,8 @@
-# Cashcraft
+# Cashcraft — система аналитики личных трат
+
+Автор — Денис Коробов.
+
+[Запуск проекта на Go](#локальный-запуск) · [Проверка Redis](#проверка-redis) · [Критерии обеих дисциплин](docs/requirements.md)
 
 Cashcraft учитывает расходы в рублях, проверяет месячные бюджеты и строит отчёт
 за выбранные даты. Google Таблицы служат интерфейсом для отправки расходов,
@@ -15,7 +19,7 @@ Cashcraft учитывает расходы в рублях, проверяет 
 | Gateway | HTTP, проверка JWT, преобразование запросов и ошибок gRPC |
 | Auth | Регистрация, хеширование паролей Argon2id, выпуск JWT Ed25519 |
 | Ledger | Бюджеты, расходы, отчёты, повтор запросов и CSV |
-| PostgreSQL и Redis | Раздельные SQL-схемы и роли для Auth и Ledger, кеш отчётов в Redis |
+| PostgreSQL и Redis | Раздельные SQL-схемы и роли для Auth и Ledger, кеш отчётов и списков бюджетов в Redis |
 
 [OpenAPI](api/openapi.yaml) · [gRPC-контракты](api/rpc/cashcraft.proto) · [Google Таблицы](sheets/README.md) · [Чек-лист](docs/requirements.md)
 
@@ -47,10 +51,9 @@ HTTP-порт настраивается через `GATEWAY_PORT`.
 
 ```bash
 docker compose logs migrate ledger gateway
-docker compose down
 ```
 
-`down` сохраняет том `final_postgres_data`. Финальный проект использует новую
+После проверок остановите стенд командой `docker compose down`. Она сохраняет том `final_postgres_data`. Финальный проект использует новую
 схему с владельцами расходов. Данные из учебного тома ДЗ №11 можно перенести
 через CSV по своему аккаунту.
 
@@ -168,7 +171,46 @@ curl -fsS "$API/api/transactions/export.csv?from=2026-12-01&to=2026-12-31" \
 Для другого адреса задайте `API_URL`. В таблице используются те же операции.
 Проверьте настройку и запись через флажок по инструкции Google Таблиц.
 
-## Отчёты при отказе Redis
+## Проверка Redis
+
+В Ledger используется `go-redis/v9`. В Redis хранятся JSON-ответы двух методов.
+
+| Запрос | Срок хранения | Поля ключа после префикса |
+| --- | ---: | --- |
+| `GET /api/reports/summary?from=2026-12-01&to=2026-12-31` | 300 с | Владелец, начало и конец периода, версия |
+| `GET /api/budgets` и `GET /api/budgets?month=2026-12` | 20 с | Владелец, `all` или месяц, версия |
+
+В Compose адрес по умолчанию — `redis:6379`, при запуске Ledger из Go —
+`localhost:6379`. Переменная `REDIS_ADDR` переопределяет адрес.
+`REDIS_DB` выбирает базу (по умолчанию 0). Если задать `REDIS_PASSWORD` в
+`.env`, Compose передаст его серверу Redis и Ledger. Порт 6379 остаётся внутри сети.
+
+После [локального запуска](#локальный-запуск) выполните из корня проекта
+в PowerShell с Python 3. Скрипт регистрирует два тестовых аккаунта, дважды
+запрашивает списки и отчёт, затем меняет лимит и сверяет ответы.
+
+```powershell
+python .\scripts\smoke.py
+docker compose logs ledger | Select-String 'Redis connected|budgets cache|report cache'
+curl.exe -fsS http://127.0.0.1:9091/metrics | Select-String '^cashcraft_redis_operations_total'
+```
+
+В Linux и macOS используйте `make smoke` и `docker compose logs ledger`.
+В журнале для одного пользователя и периода видны следующие пары записей
+(время и служебные поля опущены).
+
+```text
+msg="budgets cache" service=ledger cache=miss month=2026-12 version=1
+msg="budgets cache" service=ledger cache=hit month=2026-12 version=1
+msg="report cache" service=ledger cache=miss from=2026-12-01 to=2026-12-31 version=2
+msg="report cache" service=ledger cache=hit from=2026-12-01 to=2026-12-31 version=2
+```
+
+После изменения лимита с 3 000 до 3 500 ₽ оба списка сразу показывают
+3 500 ₽. При расходах 2 740 ₽ доля использованного бюджета меняется с
+91,33 % до 78,29 %. [Как меняются ключи](ledger/README.md#ключи-redis).
+
+### Работа при отказе Redis
 
 На чистом стенде можно запустить приложение без Redis. Для этого укажите
 только Gateway. Compose поднимет его зависимости, включая Ledger и PostgreSQL.
@@ -212,7 +254,7 @@ TEST_LEDGER_DATABASE_URL='postgres://cashcraft_ledger:YOUR_PASSWORD@127.0.0.1:55
 ```
 
 Отдельный тест запускает Redis в Testcontainers, приостанавливает контейнер,
-обновляет данные отчёта, проверяет восстановление кеша и останавливает Redis.
+проверяет новые суммы отчёта и бюджета после восстановления кеша и останавливает Redis.
 Нужен работающий Docker Engine. Тест не трогает Redis из Compose.
 
 ```bash
@@ -227,4 +269,4 @@ make redis-integration
 При локальном запуске процессов Go Auth и Ledger читают `DATABASE_URL` или
 `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSLMODE`.
 Gateway использует `AUTH_TARGET`, `LEDGER_TARGET` и `GATEWAY_ADDR`.
-Ledger использует `REDIS_ADDR` и при необходимости `REDIS_PASSWORD`.
+Параметры Ledger описаны в разделе [Проверка Redis](#проверка-redis).

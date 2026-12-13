@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -46,9 +47,13 @@ func run(ctx context.Context, log *slog.Logger) error {
 	}
 	defer db.Close()
 	registry := prometheus.NewRegistry()
-	client := cache.NewRedis(config.Get("REDIS_ADDR", "localhost:6379"), os.Getenv("REDIS_PASSWORD"), registry)
-	defer client.Close()
-	app := service.New(pg.New(db), client, log)
+	client := connectRedis(ctx, log, registry)
+	var backend service.Cache
+	if client != nil {
+		defer client.Close()
+		backend = client
+	}
+	app := service.New(pg.New(db), backend, log)
 	server := grpc.NewServer(grpc.UnaryInterceptor(grpcapi.Authenticate(verifier, log)),
 		grpc.MaxRecvMsgSize(serve.MaxMessageBytes), grpc.MaxSendMsgSize(serve.MaxMessageBytes))
 	rpc.RegisterLedgerServer(server, grpcapi.New(app))
@@ -60,4 +65,19 @@ func run(ctx context.Context, log *slog.Logger) error {
 	})
 	group.Go(func() error { return serve.GRPC(ctx, config.Get("LEDGER_ADDR", ":50051"), server, log) })
 	return group.Wait()
+}
+
+func connectRedis(ctx context.Context, log *slog.Logger, registry prometheus.Registerer) *cache.Redis {
+	db, err := strconv.Atoi(config.Get("REDIS_DB", "0"))
+	if err != nil || db < 0 {
+		log.Warn("invalid REDIS_DB, cache disabled")
+		return nil
+	}
+	client := cache.NewRedis(config.Get("REDIS_ADDR", "localhost:6379"), os.Getenv("REDIS_PASSWORD"), db, registry)
+	if err := client.Ping(ctx); err != nil {
+		log.Warn("Redis unavailable, using PostgreSQL until retry", "error", err)
+	} else {
+		log.Info("Redis connected", "db", db)
+	}
+	return client
 }

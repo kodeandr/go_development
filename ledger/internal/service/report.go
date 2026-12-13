@@ -12,7 +12,7 @@ import (
 	"github.com/kodeandr/go_development/ledger/domain"
 )
 
-var ErrCacheBypass = errors.New("report cache temporarily disabled")
+var ErrCacheBypass = errors.New("cache temporarily disabled")
 
 func (s *Service) Report(ctx context.Context, owner string, period domain.Period) (domain.ReportSummary, error) {
 	from, to := period.From.Format(time.DateOnly), period.To.Format(time.DateOnly)

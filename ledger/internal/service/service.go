@@ -25,18 +25,20 @@ type Store interface {
 	ReportSnapshot(ctx context.Context, owner string, period domain.Period) (int64, []domain.Budget, []domain.MonthlySpending, error)
 }
 
-type ReportCache interface {
+type Cache interface {
 	Get(ctx context.Context, key string) (domain.ReportSummary, bool, error)
 	Set(ctx context.Context, key string, value domain.ReportSummary) error
+	GetBudgets(ctx context.Context, key string) ([]domain.Budget, bool, error)
+	SetBudgets(ctx context.Context, key string, rows []domain.Budget) error
 }
 
 type Service struct {
 	store Store
-	cache ReportCache
+	cache Cache
 	log   *slog.Logger
 }
 
-func New(store Store, cache ReportCache, log *slog.Logger) *Service {
+func New(store Store, cache Cache, log *slog.Logger) *Service {
 	return &Service{store: store, cache: cache, log: log}
 }
 
@@ -110,15 +112,6 @@ func (s *Service) addExpense(ctx context.Context, owner string, expense domain.T
 		return tx.AdvanceVersion(ctx)
 	})
 	return expense, replayed, err
-}
-
-func (s *Service) Budgets(ctx context.Context, owner, month string) ([]domain.Budget, error) {
-	if month != "" {
-		if _, err := domain.ParseMonth(month); err != nil {
-			return nil, err
-		}
-	}
-	return s.store.Budgets(ctx, owner, month)
 }
 
 func (s *Service) Expenses(ctx context.Context, owner string, period domain.Period) ([]domain.Transaction, error) {

@@ -4,6 +4,8 @@ on:
     branches: [main]
     paths:
       - 'ledger/**'
+      - 'docker-compose.yml'
+      - 'scripts/smoke.py'
       - 'go.mod'
       - 'go.sum'
       - 'Makefile'
@@ -25,3 +27,34 @@ jobs:
         with:
           go-version: '1.25.x'
       - run: make redis-integration
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: Start services with an authenticated Redis database
+        run: |
+          go run ./auth/cmd/keygen > .env
+          for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD LEDGER_DB_PASSWORD REDIS_PASSWORD; do
+            echo "$key=$(openssl rand -hex 20)" >> .env
+          done
+          echo REDIS_DB=3 >> .env
+          REDIS_PASSWORD="" docker compose up -d --wait redis
+          docker compose up -d --build --wait
+      - name: Check both caches through Gateway
+        run: |
+          sleep 3
+          make smoke
+          docker compose logs ledger > ledger.log
+          for cache in report budgets; do
+            for result in miss hit; do
+              grep -m1 "msg=\"$cache cache\".*cache=$result" ledger.log
+            done
+          done
+          docker compose exec -T redis redis-cli -n 3 --scan --pattern 'cashcraft:report:*' | grep -q .

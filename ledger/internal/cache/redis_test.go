@@ -16,8 +16,9 @@ import (
 
 type reportStore struct {
 	service.Store
-	version   int64
-	snapshots int
+	version     int64
+	snapshots   int
+	budgetReads int
 }
 
 func (s *reportStore) Version(context.Context, string) (int64, error) { return s.version, nil }
@@ -42,7 +43,7 @@ func checkReport(t *testing.T, app *service.Service, total string) {
 
 func newApp(t *testing.T, addr string) (*Redis, *reportStore, *service.Service) {
 	t.Helper()
-	r := NewRedis(addr, "", prometheus.NewRegistry())
+	r := NewRedis(addr, "", 0, prometheus.NewRegistry())
 	t.Cleanup(func() { r.Close() })
 	s := &reportStore{version: 1}
 	return r, s, service.New(s, r, slog.New(slog.NewTextHandler(io.Discard, nil)))

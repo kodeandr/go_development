@@ -64,6 +64,10 @@ def run():
     def budget(limit, owner=token):
         return call("/api/budgets", "POST", {"month":"2026-12","category":"Транспорт","limit":limit}, owner)
 
+    def budgets(month="", owner=token):
+        query = "?month=" + month if month else ""
+        return expect(call("/api/budgets" + query, token=owner), 200)
+
     def expense(amount, key, day="2026-12-02", owner=token):
         return call("/api/transactions", "POST",
                     {"date":day,"category":" ТРАНСПОРТ ","amount":amount,"description":"Абонемент или поездка"}, owner, key)
@@ -71,7 +75,16 @@ def run():
     def report(owner=token):
         return expect(call("/api/reports/summary" + DECEMBER, token=owner), 200)
 
+    assert budgets() == budgets() == []
     expect(budget("3000.00"), 201)
+    expected = [{"month": "2026-12", "category": "Транспорт", "limit": "3000.00"}]
+    assert budgets() == budgets() == expected
+    assert budgets("2026-12") == budgets("2026-12") == expected
+    assert budgets("2026-11") == budgets("2026-11") == []
+    expect(budget("100", other), 201)
+    assert budgets(owner=other)[0]["limit"] == "100.00"
+    assert budgets() == expected
+    print("Бюджеты двух аккаунтов проверены за декабрь и за всё время.", flush=True)
     expect(expense("2240.00", "base", "2026-12-01"), 201)
     initial = report()
     assert initial["categories"][0]["remaining"] == "760.00", initial
@@ -95,12 +108,14 @@ def run():
     print("Повтор с тем же ключом вернул исходный ID. В списке осталось две покупки.", flush=True)
 
     assert expect(budget("2700"), 409)["error"]["code"] == "BUDGET_BELOW_SPENT"
+    assert budgets()[0]["limit"] == budgets("2026-12")[0]["limit"] == "3000.00"
     expect(budget("3500"), 200)
+    assert budgets()[0]["limit"] == budgets("2026-12")[0]["limit"] == "3500.00"
     assert report()["categories"][0]["used_percent"] == 78.29
     expect(budget("3000"), 200)
-    assert len(expect(call("/api/budgets?month=2026-12", token=token), 200)) == 1
+    assert budgets("2026-12") == budgets() == expected
+    assert budgets("2026-12", other)[0]["limit"] == "100.00"
 
-    expect(budget("100", other), 201)
     expect(expense("1", "base", owner=other), 201)
     assert report(other)["total"] == "1.00"
     assert len(expect(call("/api/transactions", token=other), 200)) == 1

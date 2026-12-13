@@ -35,6 +35,8 @@ func TestRedisOutage(t *testing.T) {
 	checkReport(t, app, "1.00")
 	checkCount(t, r, "get", "hit", 1)
 
+	checkBudget(t, app, "owner", "", "1.37")
+	checkBudget(t, app, "owner", "", "1.37")
 	id := container.GetContainerID()
 	if err := docker.ContainerPause(ctx, id); err != nil {
 		t.Fatal(err)
@@ -49,16 +51,19 @@ func TestRedisOutage(t *testing.T) {
 		store.version++
 		checkReport(t, app, "2.00")
 		checkCount(t, r, "get", "error", 1)
-		checkCount(t, r, "get", "bypass", 1)
-		checkCount(t, r, "set", "ok", 1)
+		checkBudget(t, app, "owner", "", "2.37")
+		checkCount(t, r, "get", "bypass", 2)
+		checkCount(t, r, "set", "ok", 2)
 		checkCount(t, r, "set", "error", 0)
 		checkCount(t, r, "set", "bypass", 0)
 	}()
 	time.Sleep(retryDelay)
 	checkReport(t, app, "2.00")
 	checkReport(t, app, "2.00")
-	checkCount(t, r, "get", "hit", 2)
-	checkCount(t, r, "set", "ok", 2)
+	checkBudget(t, app, "owner", "", "2.37")
+	checkBudget(t, app, "owner", "", "2.37")
+	checkCount(t, r, "get", "hit", 4)
+	checkCount(t, r, "set", "ok", 4)
 	if err := container.Stop(ctx, nil); err != nil {
 		t.Fatal(err)
 	}

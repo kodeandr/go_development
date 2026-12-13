@@ -77,7 +77,10 @@ func (versionedStore) ReportSnapshot(context.Context, string, domain.Period) (in
 	return 5, nil, nil, nil
 }
 
-type failedWrite struct{ readKey, writeKey string }
+type failedWrite struct {
+	Cache
+	readKey, writeKey string
+}
 
 func (c *failedWrite) Get(_ context.Context, key string) (domain.ReportSummary, bool, error) {
 	c.readKey = key
