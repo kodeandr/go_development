@@ -57,11 +57,12 @@ services:
       DB_PASSWORD: ${LEDGER_DB_PASSWORD:?set LEDGER_DB_PASSWORD in .env}
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?generate an Ed25519 key pair}
       REDIS_ADDR: redis:6379
+      LEDGER_METRICS_ADDR: ":9091"
+    ports:
+      - "127.0.0.1:${LEDGER_METRICS_PORT:-9091}:9091"
     depends_on:
       migrate:
         condition: service_completed_successfully
-      redis:
-        condition: service_started
 
   gateway:
     stop_grace_period: 12s

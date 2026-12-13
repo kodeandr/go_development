@@ -1,4 +1,4 @@
-.PHONY: build up down test integration coverage coverage-integration smoke proto
+.PHONY: build up down test integration redis-integration coverage coverage-integration smoke proto
 
 build:
 	mkdir -p .bin
@@ -16,6 +16,10 @@ test:
 
 integration:
 	go test -race -tags=integration ./ledger/internal/repository/pg -count=1
+
+redis-integration:
+	@docker info >/dev/null 2>&1 || { echo "Start Docker Engine to run the Redis integration test."; exit 1; }
+	go test -race -tags=redisintegration -run ^TestRedisOutage$$ -count=1 -timeout=3m ./ledger/internal/cache
 
 coverage:
 	go test -race -coverpkg=./auth/...,./gateway/...,./ledger/...,./shared/... -coverprofile=cover.out ./...

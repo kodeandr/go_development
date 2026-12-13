@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -11,27 +12,34 @@ import (
 	"github.com/kodeandr/go_development/ledger/domain"
 )
 
+var ErrCacheBypass = errors.New("report cache temporarily disabled")
+
 func (s *Service) Report(ctx context.Context, owner string, period domain.Period) (domain.ReportSummary, error) {
 	from, to := period.From.Format(time.DateOnly), period.To.Format(time.DateOnly)
-	version, err := s.store.Version(ctx, owner)
-	if err != nil {
-		return domain.ReportSummary{}, err
-	}
-	cacheCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	cached, hit, cacheErr := s.cache.Get(cacheCtx, reportKey(owner, from, to, version))
-	cancel()
-	if err := ctx.Err(); err != nil {
-		return domain.ReportSummary{}, err
-	}
-	if cacheErr != nil {
-		s.log.Warn("redis report read", "error", cacheErr)
-	}
-	if hit && cacheErr == nil {
-		s.log.Info("report cache", "cache", "hit", "from", from, "to", to, "version", version)
-		return cached, nil
+	var populate bool
+	if s.cache != nil {
+		version, err := s.store.Version(ctx, owner)
+		if err != nil {
+			return domain.ReportSummary{}, err
+		}
+		cached, hit, err := s.cache.Get(ctx, reportKey(owner, from, to, version))
+		if ctx.Err() != nil {
+			return domain.ReportSummary{}, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, ErrCacheBypass):
+			s.log.Debug("report cache", "cache", "bypass")
+		case err != nil:
+			s.log.Warn("redis report read", "error", err)
+		case hit:
+			s.log.Info("report cache", "cache", "hit", "from", from, "to", to, "version", version)
+			return cached, nil
+		default:
+			s.log.Info("report cache", "cache", "miss", "from", from, "to", to, "version", version)
+			populate = true
+		}
 	}
 
-	s.log.Info("report cache", "cache", "miss", "from", from, "to", to, "version", version)
 	version, budgets, spending, err := s.store.ReportSnapshot(ctx, owner, period)
 	if err != nil {
 		return domain.ReportSummary{}, err
@@ -40,14 +48,12 @@ func (s *Service) Report(ctx context.Context, owner string, period domain.Period
 	if err != nil {
 		return domain.ReportSummary{}, err
 	}
-	cacheCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
-	cacheErr = s.cache.Set(cacheCtx, reportKey(owner, from, to, version), report)
-	cancel()
-	if err := ctx.Err(); err != nil {
-		return domain.ReportSummary{}, err
-	}
-	if cacheErr != nil {
-		s.log.Warn("redis report write", "error", cacheErr)
+	if populate && ctx.Err() == nil {
+		// A concurrent write may have changed the version since the first lookup.
+		err = s.cache.Set(ctx, reportKey(owner, from, to, version), report)
+		if err != nil && !errors.Is(err, ErrCacheBypass) {
+			s.log.Warn("redis report write", "error", err)
+		}
 	}
 	return report, nil
 }

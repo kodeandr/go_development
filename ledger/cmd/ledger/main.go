@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,9 +16,12 @@ import (
 	"github.com/kodeandr/go_development/ledger/internal/service"
 	"github.com/kodeandr/go_development/shared/config"
 	"github.com/kodeandr/go_development/shared/database"
+	"github.com/kodeandr/go_development/shared/httpserver"
 	"github.com/kodeandr/go_development/shared/serve"
 	"github.com/kodeandr/go_development/shared/session"
-	"github.com/redis/go-redis/v9"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 )
 
@@ -41,13 +45,19 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	defer db.Close()
-	client := redis.NewClient(&redis.Options{Addr: config.Get("REDIS_ADDR", "localhost:6379"),
-		Password: os.Getenv("REDIS_PASSWORD"), MaxRetries: -1, ContextTimeoutEnabled: true,
-		DialTimeout: 200 * time.Millisecond, ReadTimeout: 200 * time.Millisecond, WriteTimeout: 200 * time.Millisecond})
+	registry := prometheus.NewRegistry()
+	client := cache.NewRedis(config.Get("REDIS_ADDR", "localhost:6379"), os.Getenv("REDIS_PASSWORD"), registry)
 	defer client.Close()
-	app := service.New(pg.New(db), cache.Redis{Client: client}, log)
+	app := service.New(pg.New(db), client, log)
 	server := grpc.NewServer(grpc.UnaryInterceptor(grpcapi.Authenticate(verifier, log)),
 		grpc.MaxRecvMsgSize(serve.MaxMessageBytes), grpc.MaxSendMsgSize(serve.MaxMessageBytes))
 	rpc.RegisterLedgerServer(server, grpcapi.New(app))
-	return serve.GRPC(ctx, config.Get("LEDGER_ADDR", ":50051"), server, log)
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		return httpserver.Run(ctx, config.Get("LEDGER_METRICS_ADDR", "127.0.0.1:9091"), mux, log, 5*time.Second)
+	})
+	group.Go(func() error { return serve.GRPC(ctx, config.Get("LEDGER_ADDR", ":50051"), server, log) })
+	return group.Wait()
 }

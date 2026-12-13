@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/kodeandr/go_development/ledger/domain"
@@ -65,5 +67,36 @@ func TestCSVParsesBeforeValidatingAndPreservesRows(t *testing.T) {
 	cancel()
 	if _, err := checkRows(canceled, rows); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
+
+type versionedStore struct{ Store }
+
+func (versionedStore) Version(context.Context, string) (int64, error) { return 4, nil }
+func (versionedStore) ReportSnapshot(context.Context, string, domain.Period) (int64, []domain.Budget, []domain.MonthlySpending, error) {
+	return 5, nil, nil, nil
+}
+
+type failedWrite struct{ readKey, writeKey string }
+
+func (c *failedWrite) Get(_ context.Context, key string) (domain.ReportSummary, bool, error) {
+	c.readKey = key
+	return domain.ReportSummary{}, false, nil
+}
+func (c *failedWrite) Set(_ context.Context, key string, _ domain.ReportSummary) error {
+	c.writeKey = key
+	return context.DeadlineExceeded
+}
+
+func TestReportUsesSnapshotVersionAndToleratesWriteTimeout(t *testing.T) {
+	period, _ := domain.ParsePeriod("2026-12-01", "2026-12-31", false)
+	cache := &failedWrite{}
+	app := New(versionedStore{}, cache, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	report, err := app.Report(t.Context(), "owner", period)
+	if err != nil || report.Total != "0.00" {
+		t.Fatalf("total=%s error=%v", report.Total, err)
+	}
+	if cache.readKey != "cashcraft:report:v1:owner:2026-12-01:2026-12-31:4" || cache.writeKey != "cashcraft:report:v1:owner:2026-12-01:2026-12-31:5" {
+		t.Fatalf("GET %s, SET %s", cache.readKey, cache.writeKey)
 	}
 }

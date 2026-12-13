@@ -1,0 +1,27 @@
+name: Redis outage and recovery
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ledger/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Makefile'
+      - '.github/workflows/redis.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  redis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - run: make redis-integration

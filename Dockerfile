@@ -23,7 +23,7 @@ ENTRYPOINT ["/app/gateway"]
 
 FROM runtime AS ledger
 COPY --from=builder /out/ledger /app/ledger
-EXPOSE 50051
+EXPOSE 50051 9091
 ENTRYPOINT ["/app/ledger"]
 
 FROM runtime AS auth

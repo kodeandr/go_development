@@ -112,3 +112,39 @@ func TestConcurrentWritesAcrossConnections(t *testing.T) {
 		t.Fatalf("budget race: successes=%d conflicts=%d", successes, conflicts)
 	}
 }
+
+func TestImportVersionTracksCommittedExpenses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dsn := os.Getenv("TEST_LEDGER_DATABASE_URL")
+	if dsn == "" {
+		t.Fatal("set TEST_LEDGER_DATABASE_URL for the integration test")
+	}
+	db, err := database.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := pg.New(db)
+	app := service.New(store, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	owner := rand.Text()
+	budget, _ := domain.NewBudget("Метро", "2026-12", "100.00")
+	if _, err := app.SetBudget(ctx, owner, budget); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Version(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("date,category,amount,description\n" +
+		"2026-12-01,Метро,40,Утро\n2026-12-01,Метро,60,Вечер\n2026-12-02,Метро,40,Утро\n")
+	for _, want := range []struct{ added, replayed int }{{2, 0}, {0, 2}} {
+		result, err := app.ImportCSV(ctx, owner, "metro-dec", data)
+		if err != nil || result.Added != want.added || result.Replayed != want.replayed || result.Rejected != 1 {
+			t.Fatalf("import: %+v, err=%v, want %+v and one rejection", result, err, want)
+		}
+		if got, err := store.Version(ctx, owner); err != nil || got != before+2 {
+			t.Fatalf("version=%d, err=%v, want %d", got, err, before+2)
+		}
+	}
+}

@@ -168,6 +168,31 @@ curl -fsS "$API/api/transactions/export.csv?from=2026-12-01&to=2026-12-31" \
 Для другого адреса задайте `API_URL`. В таблице используются те же операции.
 Проверьте настройку и запись через флажок по инструкции Google Таблиц.
 
+## Отчёты при отказе Redis
+
+На чистом стенде можно запустить приложение без Redis. Для этого укажите
+только Gateway. Compose поднимет его зависимости, включая Ledger и PostgreSQL.
+
+```bash
+docker compose up -d --build --wait gateway
+make smoke
+docker compose up -d redis
+```
+
+Через две секунды запросите отчёт дважды за один период без новых записей.
+При первом обращении к пустому кешу Ledger запишет в лог `cache=miss`,
+при повторе — `cache=hit`. Если Redis недоступен, Ledger вернёт отчёт из
+PostgreSQL. При восстановлении Redis перезапускать Ledger не нужно.
+
+```bash
+docker compose logs ledger
+curl -fsS http://127.0.0.1:9091/metrics
+```
+
+Порт метрик задаёт `LEDGER_METRICS_PORT`. Compose публикует его только на
+локальном интерфейсе. [Счётчики и время операций](ledger/README.md#метрики)
+доступны напрямую у Ledger, через публичный Gateway маршрут не проходит.
+
 ## Проверки
 
 ```bash
@@ -185,6 +210,16 @@ make smoke
 docker compose -f docker-compose.yml -f deploy/test-ports.yml up -d --wait
 TEST_LEDGER_DATABASE_URL='postgres://cashcraft_ledger:YOUR_PASSWORD@127.0.0.1:55432/cashcraft?sslmode=disable' make integration
 ```
+
+Отдельный тест запускает Redis в Testcontainers, приостанавливает контейнер,
+обновляет данные отчёта, проверяет восстановление кеша и останавливает Redis.
+Нужен работающий Docker Engine. Тест не трогает Redis из Compose.
+
+```bash
+make redis-integration
+```
+
+Без Make используйте `go test -race -tags=redisintegration -run '^TestRedisOutage$' -count=1 -timeout=3m ./ledger/internal/cache`.
 
 В репозитории приложен профиль [cover.out](cover.out), полученный запуском
 `make coverage-integration` с тем же DSN.
